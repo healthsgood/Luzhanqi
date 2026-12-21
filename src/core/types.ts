@@ -26,14 +26,14 @@ export interface GameRulesConfig {
 
 export function createDefaultRules(overrides?: Partial<GameRulesConfig>): GameRulesConfig {
   return {
-    drawRule: DrawRule.NoCapture70Steps,
+    drawRule: DrawRule.Unlimited,
     noCaptureDrawLimit: 70,
     maxTotalStepsDrawLimit: 1000,
     hqAttackRule: HeadquartersAttackRule.ProtectedExceptMineAndFlag,
     mineCaptureRule: CaptureSpecialRule.EngineerOnly,
     flagCaptureRule: CaptureSpecialRule.EngineerOnly,
     allowUndo: true,
-    difficulty: AIDifficulty.Intermediate,
+    difficulty: AIDifficulty.Master,
     isPvE: true,
     ...overrides
   };

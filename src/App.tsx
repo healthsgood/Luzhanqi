@@ -12,6 +12,7 @@ import {
 } from './core/enums';
 import { createDefaultRules, createEmptyStats, GameRulesConfig } from './core/types';
 import { JunqiSceneController, RankCardInfo, SceneGameState } from './scene/junqiSceneController';
+import { loadSavedRules } from './scene/persistence';
 import { resolveAutoWeatherPreset } from './scene/weatherPresets';
 import GameCanvas from './ui/GameCanvas';
 
@@ -52,13 +53,13 @@ export default function App() {
     player1Side: Side.None,
     isAiThinking: false,
     canUndo: false,
-    difficulty: AIDifficulty.Intermediate,
+    difficulty: loadSavedRules().difficulty,
     stats: createEmptyStats(),
     remainingRedMines: 3,
     remainingBlueMines: 3,
     lastToast: ''
   });
-  const [rules, setRules] = createSignal<GameRulesConfig>(createDefaultRules());
+  const [rules, setRules] = createSignal<GameRulesConfig>(loadSavedRules());
   const [rankCard, setRankCard] = createSignal<RankCardInfo | null>(null);
   const [showRules, setShowRules] = createSignal(false);
   const checkWideLayout = () =>
@@ -105,6 +106,7 @@ export default function App() {
       <GameCanvas
         onControllerReady={(ctrl) => {
           controller = ctrl;
+          setRules(ctrl.getRules());
         }}
         onStateChange={setGame}
         onRankCard={setRankCard}

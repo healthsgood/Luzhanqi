@@ -43,6 +43,7 @@ import { BattleEvent, flipAction, GameRulesConfig, MatchStats, moveAction, MoveA
 import { AIWorkerRequest, AIWorkerResponse } from '../workers/ai.worker';
 import { BOARD_LAYOUT, getNodeWorldPos, getPaperHeightAt } from './boardLayout';
 import { CameraViewMode, FixedCameraRig } from './cameraRig';
+import { loadSavedMatch, loadSavedRules, saveMatch, saveRules } from './persistence';
 import {
   buildCurvedCourtyardSweep,
   buildFoldedPaperBoard,
@@ -131,7 +132,7 @@ function easeInOutCubic(t: number): number {
 export class JunqiSceneController {
   private readonly container: HTMLElement;
   private readonly graph = new BoardGraph();
-  private readonly engine = new JunqiGameEngine();
+  private readonly engine = new JunqiGameEngine(loadSavedRules());
   private readonly audio = new JunqiAudioManager();
   private readonly scene = new Scene();
   private readonly cameraRig: FixedCameraRig;
@@ -391,8 +392,14 @@ export class JunqiSceneController {
     // Initialize Web Worker for off-main-thread AI search
     this.initAIWorker();
 
-    // Start fresh random 50-piece face-down match
-    this.engine.startNewRandomGame();
+    // Restore saved in-progress match if available, otherwise start fresh random 50-piece face-down match
+    const saved = loadSavedMatch();
+    if (saved) {
+      this.engine.importSnapshot(saved);
+    } else {
+      this.engine.startNewRandomGame();
+      saveMatch(this.engine.exportSnapshot());
+    }
     this.rebuildBoardVisuals();
   }
 
@@ -462,6 +469,10 @@ export class JunqiSceneController {
     this.cameraRig.setViewMode(mode);
     this.clearSelection();
     this.emitState();
+    // If resumed mid-match on AI's turn, kick off AI move automatically
+    if (mode === 'play' && this.engine.rules.isPvE && this.engine.phase === GamePhase.Playing && this.engine.currentTurn === PlayerSlot.Player1 && !this.isAiThinking) {
+      this.scheduleAIMove();
+    }
   }
 
   startNewGame(): void {
@@ -470,6 +481,7 @@ export class JunqiSceneController {
     this.isAnimatingAction = false;
     this.clearSelection();
     this.engine.startNewRandomGame();
+    saveMatch(this.engine.exportSnapshot());
     this.rebuildBoardVisuals();
     this.showToast('新局开始：点击任意暗子翻开定色');
     this.emitState();
@@ -502,11 +514,13 @@ export class JunqiSceneController {
 
   setDifficulty(diff: AIDifficulty): void {
     this.engine.rules.difficulty = diff;
+    saveRules(this.engine.rules);
     this.emitState();
   }
 
   updateRules(partial: Partial<GameRulesConfig>): void {
     Object.assign(this.engine.rules, partial);
+    saveRules(this.engine.rules);
     this.emitState();
   }
 
@@ -520,6 +534,7 @@ export class JunqiSceneController {
     if (this.engine.undo()) {
       this.clearSelection();
       this.rebuildBoardVisuals();
+      saveMatch(this.engine.exportSnapshot());
       this.audio.playSelect();
       this.showToast('已悔棋');
       this.emitState();
@@ -532,6 +547,7 @@ export class JunqiSceneController {
     this.audio.unlock();
     this.cancelPendingAI();
     this.engine.resign(PlayerSlot.Player0);
+    saveMatch(this.engine.exportSnapshot());
     this.audio.playResult(false);
     this.emitState();
   }
@@ -540,6 +556,7 @@ export class JunqiSceneController {
     this.audio.unlock();
     this.cancelPendingAI();
     this.engine.agreeDraw();
+    saveMatch(this.engine.exportSnapshot());
     this.showToast('双方求和');
     this.emitState();
   }
@@ -749,6 +766,7 @@ export class JunqiSceneController {
     const evt = this.engine.tryExecuteAction(action);
     if (!evt) return;
 
+    saveMatch(this.engine.exportSnapshot());
     this.clearSelection();
     this.isAnimatingAction = true;
 

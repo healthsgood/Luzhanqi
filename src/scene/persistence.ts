@@ -1,0 +1,61 @@
+import { createDefaultRules, GameRulesConfig } from '../core/types';
+import { GameSnapshot } from '../core/undoStack';
+
+const RULES_KEY = 'junqi_rules_v1';
+const MATCH_KEY = 'junqi_match_v1';
+
+export function loadSavedRules(): GameRulesConfig {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return createDefaultRules();
+  }
+  try {
+    const raw = window.localStorage.getItem(RULES_KEY);
+    if (!raw) return createDefaultRules();
+    const parsed = JSON.parse(raw) as Partial<GameRulesConfig>;
+    return createDefaultRules(parsed);
+  } catch {
+    return createDefaultRules();
+  }
+}
+
+export function saveRules(rules: GameRulesConfig): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(RULES_KEY, JSON.stringify(rules));
+  } catch {
+    // ignore storage quota/privacy errors
+  }
+}
+
+export function loadSavedMatch(): GameSnapshot | null {
+  if (typeof window === 'undefined' || !window.localStorage) return null;
+  try {
+    const raw = window.localStorage.getItem(MATCH_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as GameSnapshot;
+    if (!parsed || !Array.isArray(parsed.board) || parsed.board.length !== 60 || !parsed.stats) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function saveMatch(snapshot: GameSnapshot): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(MATCH_KEY, JSON.stringify(snapshot));
+  } catch {
+    // ignore storage quota/privacy errors
+  }
+}
+
+export function clearSavedMatch(): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.removeItem(MATCH_KEY);
+  } catch {
+    // ignore
+  }
+}
