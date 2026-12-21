@@ -1,0 +1,1275 @@
+import {
+  ACESFilmicToneMapping,
+  BufferGeometry,
+  CanvasTexture,
+  Color,
+  DirectionalLight,
+  Float32BufferAttribute,
+  Group,
+  HemisphereLight,
+  Mesh,
+  MeshBasicMaterial,
+  MeshStandardMaterial,
+  PCFSoftShadowMap,
+  PlaneGeometry,
+  PointLight,
+  Points,
+  PointsMaterial,
+  Raycaster,
+  RingGeometry,
+  Scene,
+  SRGBColorSpace,
+  Texture,
+  TextureLoader,
+  Vector2,
+  Vector3
+} from 'three';
+import { WebGPURenderer } from 'three/webgpu';
+import { JunqiAudioManager } from '../audio/junqiAudio';
+import { BoardGraph } from '../core/boardGraph';
+import {
+  ActionType,
+  AIDifficulty,
+  CombatOutcome,
+  EndReason,
+  GamePhase,
+  PieceRank,
+  PlayerSlot,
+  RANK_LABELS,
+  Side
+} from '../core/enums';
+import { JunqiGameEngine } from '../core/junqiEngine';
+import { BattleEvent, flipAction, GameRulesConfig, MatchStats, moveAction, MoveAction, PieceViewState } from '../core/types';
+import { AIWorkerRequest, AIWorkerResponse } from '../workers/ai.worker';
+import { BOARD_LAYOUT, getNodeWorldPos, getPaperHeightAt } from './boardLayout';
+import { CameraViewMode, FixedCameraRig } from './cameraRig';
+import {
+  buildCurvedCourtyardSweep,
+  buildFoldedPaperBoard,
+  createChamferedPieceBodyGeometry,
+  createSharedHitboxGeometry,
+  createSharedPiecePlateGeometry
+} from './meshBuilders';
+import {
+  createPaperBoardTextures,
+  PieceTextureCache,
+  releaseCanvas
+} from './proceduralTextures';
+import {
+  getWeatherPreset,
+  resolveAutoWeatherPreset,
+  WEATHER_PRESETS,
+  WeatherPreset,
+  WeatherPresetId
+} from './weatherPresets';
+
+export interface SceneGameState {
+  activePreset: WeatherPresetId;
+  viewMode: CameraViewMode;
+  phase: GamePhase;
+  endReason: EndReason;
+  currentTurn: PlayerSlot;
+  player0Side: Side;
+  player1Side: Side;
+  isAiThinking: boolean;
+  canUndo: boolean;
+  difficulty: AIDifficulty;
+  stats: MatchStats;
+  remainingRedMines: number;
+  remainingBlueMines: number;
+  lastToast: string;
+}
+
+export interface RankCardInfo {
+  side: Side;
+  rank: PieceRank;
+  label: string;
+}
+
+interface VisualPiece {
+  pieceId: number;
+  nodeIndex: number;
+  isRevealed: boolean;
+  visibleSide: Side | null;
+  visibleRank: PieceRank | null;
+  root: Group;
+  pivot: Group;
+  frontPlate: Mesh;
+  hitbox: Mesh;
+  baseY: number;
+  // Flip animation
+  isFlipping: boolean;
+  flipProgress: number;
+  flipFrom: number;
+  flipTo: number;
+  // Path move animation
+  isMoving: boolean;
+  moveProgress: number;
+  moveDuration: number;
+  moveWaypoints: Vector3[];
+  // Selection lift state
+  isSelected: boolean;
+  liftAmount: number;
+  // Destruction shrink animation
+  isRemoving: boolean;
+  removeProgress: number;
+}
+
+interface PulseBurst {
+  mesh: Mesh;
+  progress: number;
+}
+
+function easeOutBackGentle(t: number): number {
+  const c1 = 0.8;
+  const c3 = c1 + 1;
+  return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+}
+
+function easeInOutCubic(t: number): number {
+  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+}
+
+export class JunqiSceneController {
+  private readonly container: HTMLElement;
+  private readonly graph = new BoardGraph();
+  private readonly engine = new JunqiGameEngine();
+  private readonly audio = new JunqiAudioManager();
+  private readonly scene = new Scene();
+  private readonly cameraRig: FixedCameraRig;
+  private readonly raycaster = new Raycaster();
+  private readonly pointerNDC = new Vector2();
+
+  private renderer: WebGPURenderer | null = null;
+  private aiWorker: Worker | null = null;
+  private workerRequestSeq = 0;
+  private pendingAiReqId: number | null = null;
+  private aiTimer: number | null = null;
+
+  private readonly pieceTextureCache = new PieceTextureCache();
+  private readonly paperTextures = createPaperBoardTextures(this.graph);
+  private readonly loadedTextures: Texture[] = [];
+  private readonly sharedGeometries: BufferGeometry[] = [];
+  private readonly sharedMaterials: (MeshStandardMaterial | MeshBasicMaterial | PointsMaterial)[] = [];
+  private readonly frontMatCache = new Map<string, MeshStandardMaterial>();
+
+  private readonly pieceBodyGeo: BufferGeometry;
+  private readonly piecePlateGeo: PlaneGeometry;
+  private readonly pieceHitboxGeo: BufferGeometry;
+  private readonly pieceBodyMat: MeshStandardMaterial;
+  private readonly pieceBackMat: MeshStandardMaterial;
+  private readonly hitboxMat: MeshBasicMaterial;
+  private readonly burstGeo: RingGeometry;
+
+  private readonly dirLight: DirectionalLight;
+  private readonly hemiLight: HemisphereLight;
+  private readonly lampLight: PointLight;
+  private readonly textureLoader = new TextureLoader();
+  private readonly bgTextureMap = new Map<WeatherPresetId, Texture>();
+  private readonly bgBackMat: MeshBasicMaterial;
+  private readonly bgFrontMat: MeshBasicMaterial;
+
+  private rainPoints: Points | null = null;
+  private rainMat: PointsMaterial | null = null;
+  private rainCanvas: HTMLCanvasElement | null = null;
+  private rainVelocities: Float32Array = new Float32Array(0);
+
+  // Interactive board pieces & node hitboxes
+  private readonly piecesGroup = new Group();
+  private readonly visualPieces = new Map<number, VisualPiece>();
+  private readonly removingPieces: VisualPiece[] = [];
+  private readonly nodeHitboxes: Mesh[] = [];
+  private readonly nodeMarkers = new Map<number, Mesh>();
+  private readonly attackMarkers = new Map<number, Mesh>();
+  private readonly selectedRing: Mesh;
+  private readonly bursts: PulseBurst[] = [];
+
+  private selectedNode: number | null = null;
+  private legalTargetsForSelected = new Set<number>();
+  private isAiThinking = false;
+  private isAnimatingAction = false;
+  private lastToast = '';
+
+  // Long-press state for elder-friendly Rank Card
+  private pressTimer: number | null = null;
+  private pressStartPos = { x: 0, y: 0 };
+  private pressDidLongTrigger = false;
+
+  private readonly daytimeChoice: 'sunny' | 'rainy_wet' = Math.random() < 0.75 ? 'sunny' : 'rainy_wet';
+  private activePreset: WeatherPreset = getWeatherPreset(resolveAutoWeatherPreset(this.daytimeChoice));
+  private fromPreset: WeatherPreset = this.activePreset;
+  private targetPreset: WeatherPreset = this.activePreset;
+  private weatherLerp = 1;
+  private readonly weatherDuration = 1.2;
+  private autoWeatherTimer: number | null = null;
+  private flameTime = 0;
+
+  private rafId: number | null = null;
+  private lastTime = 0;
+  private disposed = false;
+
+  private onStateChange?: (state: SceneGameState) => void;
+  private onRankCard?: (info: RankCardInfo | null) => void;
+  private onToast?: (text: string) => void;
+
+  private readonly boundResize = () => this.handleResize();
+  private readonly boundPointerDown = (e: PointerEvent) => this.handlePointerDown(e);
+  private readonly boundPointerMove = (e: PointerEvent) => this.handlePointerMove(e);
+  private readonly boundPointerUp = (e: PointerEvent) => this.handlePointerUp(e);
+
+  constructor(
+    container: HTMLElement,
+    callbacks?: {
+      onStateChange?: (state: SceneGameState) => void;
+      onRankCard?: (info: RankCardInfo | null) => void;
+      onToast?: (text: string) => void;
+    }
+  ) {
+    this.container = container;
+    this.onStateChange = callbacks?.onStateChange;
+    this.onRankCard = callbacks?.onRankCard;
+    this.onToast = callbacks?.onToast;
+
+    const w = container.clientWidth || window.innerWidth;
+    const h = container.clientHeight || window.innerHeight;
+    this.cameraRig = new FixedCameraRig(w, h);
+
+    this.scene.background = new Color(this.activePreset.fogColor);
+    this.scene.fog = null;
+
+    // 3D curved L-shaped courtyard cyclorama sweep
+    const sweepGeo = buildCurvedCourtyardSweep();
+    this.sharedGeometries.push(sweepGeo);
+
+    this.bgBackMat = new MeshBasicMaterial({ color: 0xffffff, depthWrite: true });
+    this.bgFrontMat = new MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false
+    });
+    this.sharedMaterials.push(this.bgBackMat, this.bgFrontMat);
+
+    const sweepBack = new Mesh(sweepGeo, this.bgBackMat);
+    sweepBack.position.y = -0.02;
+    this.scene.add(sweepBack);
+
+    const sweepFront = new Mesh(sweepGeo, this.bgFrontMat);
+    sweepFront.position.y = -0.012;
+    sweepFront.position.z = 0.02;
+    this.scene.add(sweepFront);
+
+    this.preloadCourtyardTextures();
+
+    // Lighting rig
+    this.hemiLight = new HemisphereLight(
+      this.activePreset.hemiSkyColor,
+      this.activePreset.hemiGroundColor,
+      this.activePreset.hemiIntensity
+    );
+    this.scene.add(this.hemiLight);
+
+    this.dirLight = new DirectionalLight(this.activePreset.dirLightColor, this.activePreset.dirLightIntensity);
+    this.dirLight.position.set(...this.activePreset.dirLightPos);
+    this.dirLight.castShadow = true;
+    this.dirLight.shadow.mapSize.set(2048, 2048);
+    this.dirLight.shadow.camera.near = 2;
+    this.dirLight.shadow.camera.far = 38;
+    const d = 10.5;
+    this.dirLight.shadow.camera.left = -d;
+    this.dirLight.shadow.camera.right = d;
+    this.dirLight.shadow.camera.top = d;
+    this.dirLight.shadow.camera.bottom = -d;
+    this.dirLight.shadow.bias = -0.0004;
+    this.scene.add(this.dirLight);
+
+    this.lampLight = new PointLight(this.activePreset.lampColor, this.activePreset.lampIntensity, 34, 1.25);
+    this.lampLight.position.set(0.2, 6.2, 0.8);
+    this.lampLight.castShadow = false;
+    this.scene.add(this.lampLight);
+
+    // Worn folded paper board resting directly on the courtyard dirt
+    this.scene.add(buildFoldedPaperBoard(this.paperTextures));
+    this.scene.add(this.piecesGroup);
+
+    // Shared piece geometries & materials (Safari-safe <= 25 textures)
+    this.pieceBodyGeo = createChamferedPieceBodyGeometry();
+    this.piecePlateGeo = createSharedPiecePlateGeometry();
+    this.pieceHitboxGeo = createSharedHitboxGeometry();
+    this.burstGeo = new RingGeometry(0.18, 0.42, 24);
+    this.burstGeo.rotateX(-Math.PI * 0.5);
+    this.sharedGeometries.push(this.pieceBodyGeo, this.piecePlateGeo, this.pieceHitboxGeo, this.burstGeo);
+
+    this.pieceBodyMat = new MeshStandardMaterial({ color: 0x3b4838, roughness: 0.38, metalness: 0.08 });
+    this.pieceBackMat = new MeshStandardMaterial({
+      map: this.pieceTextureCache.getBackTexture(),
+      roughness: 0.54,
+      metalness: 0.04
+    });
+    this.hitboxMat = new MeshBasicMaterial({
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      colorWrite: false
+    });
+    this.sharedMaterials.push(this.pieceBodyMat, this.pieceBackMat, this.hitboxMat);
+
+    // Soft rectangular selection shadow/glow hugging the piece footprint (replaces chunky yellow ring!)
+    const selGeo = new PlaneGeometry(BOARD_LAYOUT.pieceWidth + 0.26, BOARD_LAYOUT.pieceDepth + 0.24);
+    selGeo.rotateX(-Math.PI * 0.5);
+    const selTexCanvas = document.createElement('canvas');
+    selTexCanvas.width = 128;
+    selTexCanvas.height = 96;
+    const sctx = selTexCanvas.getContext('2d')!;
+    const sg = sctx.createRadialGradient(64, 48, 20, 64, 48, 60);
+    sg.addColorStop(0, 'rgba(255,214,120,0.42)');
+    sg.addColorStop(0.65, 'rgba(255,200,90,0.28)');
+    sg.addColorStop(1, 'rgba(255,200,90,0)');
+    sctx.fillStyle = sg;
+    sctx.fillRect(0, 0, 128, 96);
+    const selTex = new CanvasTexture(selTexCanvas);
+    this.loadedTextures.push(selTex);
+    this.sharedGeometries.push(selGeo);
+    const selMat = new MeshBasicMaterial({
+      map: selTex,
+      transparent: true,
+      depthWrite: false
+    });
+    this.sharedMaterials.push(selMat);
+    this.selectedRing = new Mesh(selGeo, selMat);
+    this.selectedRing.visible = false;
+    this.scene.add(this.selectedRing);
+
+    // Subtle sage dot for empty legal moves & muted crimson halo for capturable enemy pieces
+    const dotGeo = new PlaneGeometry(0.46, 0.46);
+    dotGeo.rotateX(-Math.PI * 0.5);
+    const dotCanvas = document.createElement('canvas');
+    dotCanvas.width = 64;
+    dotCanvas.height = 64;
+    const dctx = dotCanvas.getContext('2d')!;
+    const dg = dctx.createRadialGradient(32, 32, 6, 32, 32, 26);
+    dg.addColorStop(0, 'rgba(46,125,50,0.88)');
+    dg.addColorStop(0.55, 'rgba(46,125,50,0.55)');
+    dg.addColorStop(1, 'rgba(46,125,50,0)');
+    dctx.fillStyle = dg;
+    dctx.fillRect(0, 0, 64, 64);
+    const dotTex = new CanvasTexture(dotCanvas);
+    this.loadedTextures.push(dotTex);
+    const markerMat = new MeshBasicMaterial({ map: dotTex, transparent: true, depthWrite: false });
+
+    const atkGeo = new PlaneGeometry(BOARD_LAYOUT.pieceWidth + 0.18, BOARD_LAYOUT.pieceDepth + 0.18);
+    atkGeo.rotateX(-Math.PI * 0.5);
+    const atkMat = new MeshBasicMaterial({ color: 0xc62828, transparent: true, opacity: 0.36, depthWrite: false });
+
+    this.sharedGeometries.push(dotGeo, atkGeo);
+    this.sharedMaterials.push(markerMat, atkMat);
+
+    for (let i = 0; i < BoardGraph.NODE_COUNT; i++) {
+      const pos = getNodeWorldPos(i);
+      const y = getPaperHeightAt(pos.x, pos.z);
+
+      const hb = new Mesh(this.pieceHitboxGeo, this.hitboxMat);
+      hb.position.set(pos.x, y + 0.16, pos.z);
+      hb.userData.nodeIndex = i;
+      this.scene.add(hb);
+      this.nodeHitboxes.push(hb);
+
+      const marker = new Mesh(dotGeo, markerMat);
+      marker.position.set(pos.x, y + 0.016, pos.z);
+      marker.visible = false;
+      this.scene.add(marker);
+      this.nodeMarkers.set(i, marker);
+
+      const atkMarker = new Mesh(atkGeo, atkMat);
+      atkMarker.position.set(pos.x, y + 0.018, pos.z);
+      atkMarker.visible = false;
+      this.scene.add(atkMarker);
+      this.attackMarkers.set(i, atkMarker);
+    }
+
+    this.buildRainParticles();
+
+    // Initialize Web Worker for off-main-thread AI search
+    this.initAIWorker();
+
+    // Start fresh random 50-piece face-down match
+    this.engine.startNewRandomGame();
+    this.rebuildBoardVisuals();
+  }
+
+  async init(): Promise<void> {
+    if (this.disposed) return;
+
+    const renderer = new WebGPURenderer({
+      antialias: true,
+      powerPreference: 'high-performance'
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(this.container.clientWidth || window.innerWidth, this.container.clientHeight || window.innerHeight);
+    renderer.toneMapping = ACESFilmicToneMapping;
+    renderer.toneMappingExposure = this.activePreset.exposure;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = PCFSoftShadowMap;
+
+    await renderer.init();
+    if (this.disposed) {
+      renderer.dispose();
+      return;
+    }
+
+    this.renderer = renderer;
+    renderer.domElement.style.display = 'block';
+    renderer.domElement.style.width = '100%';
+    renderer.domElement.style.height = '100%';
+    renderer.domElement.style.touchAction = 'none';
+    this.container.appendChild(renderer.domElement);
+
+    window.addEventListener('resize', this.boundResize);
+    renderer.domElement.addEventListener('pointerdown', this.boundPointerDown);
+    window.addEventListener('pointermove', this.boundPointerMove);
+    window.addEventListener('pointerup', this.boundPointerUp);
+    window.addEventListener('pointercancel', this.boundPointerUp);
+
+    this.applyPresetInstant(this.activePreset);
+    this.emitState();
+
+    // Check local clock every 60s to smoothly cross-fade courtyard mood across dawn/day/dusk/night
+    this.autoWeatherTimer = window.setInterval(() => {
+      if (this.disposed) return;
+      const desired = resolveAutoWeatherPreset(this.daytimeChoice);
+      if (desired !== this.targetPreset.id) {
+        this.setWeatherPreset(desired);
+      }
+    }, 60_000);
+
+    this.lastTime = performance.now();
+    this.loop(this.lastTime);
+  }
+
+  // --- Public UI Controls ---
+
+  setViewMode(mode: CameraViewMode): void {
+    this.audio.unlock();
+    this.cameraRig.setViewMode(mode);
+    this.clearSelection();
+    this.emitState();
+  }
+
+  startNewGame(): void {
+    this.audio.unlock();
+    this.cancelPendingAI();
+    this.isAnimatingAction = false;
+    this.clearSelection();
+    this.engine.startNewRandomGame();
+    this.rebuildBoardVisuals();
+    this.showToast('新局开始：点击任意暗子翻开定色');
+    this.emitState();
+  }
+
+  setWeatherPreset(id: WeatherPresetId): void {
+    this.audio.unlock();
+    const next = getWeatherPreset(id);
+    if (next.id === this.targetPreset.id && this.weatherLerp >= 1) return;
+
+    this.fromPreset = this.sampleCurrentInterpolatedPreset();
+    this.targetPreset = next;
+    this.weatherLerp = 0;
+    this.activePreset = next;
+
+    const backTex = this.bgTextureMap.get(this.fromPreset.id);
+    const frontTex = this.bgTextureMap.get(next.id);
+    if (backTex) {
+      this.bgBackMat.map = backTex;
+      this.bgBackMat.needsUpdate = true;
+    }
+    if (frontTex) {
+      this.bgFrontMat.map = frontTex;
+      this.bgFrontMat.needsUpdate = true;
+    }
+    this.bgFrontMat.opacity = 0;
+    this.emitState();
+  }
+
+  setDifficulty(diff: AIDifficulty): void {
+    this.engine.rules.difficulty = diff;
+    this.emitState();
+  }
+
+  updateRules(partial: Partial<GameRulesConfig>): void {
+    Object.assign(this.engine.rules, partial);
+    this.emitState();
+  }
+
+  getRules(): GameRulesConfig {
+    return { ...this.engine.rules };
+  }
+
+  undoMove(): void {
+    this.audio.unlock();
+    if (this.isAiThinking || this.isAnimatingAction) return;
+    if (this.engine.undo()) {
+      this.clearSelection();
+      this.rebuildBoardVisuals();
+      this.audio.playSelect();
+      this.showToast('已悔棋');
+      this.emitState();
+    } else {
+      this.showToast('当前无法悔棋');
+    }
+  }
+
+  resign(): void {
+    this.audio.unlock();
+    this.cancelPendingAI();
+    this.engine.resign(PlayerSlot.Player0);
+    this.audio.playResult(false);
+    this.emitState();
+  }
+
+  agreeDraw(): void {
+    this.audio.unlock();
+    this.cancelPendingAI();
+    this.engine.agreeDraw();
+    this.showToast('双方求和');
+    this.emitState();
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.cancelPendingAI();
+    this.clearPressTimer();
+    if (this.autoWeatherTimer !== null) {
+      window.clearInterval(this.autoWeatherTimer);
+      this.autoWeatherTimer = null;
+    }
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+
+    this.aiWorker?.terminate();
+    this.aiWorker = null;
+
+    window.removeEventListener('resize', this.boundResize);
+    window.removeEventListener('pointermove', this.boundPointerMove);
+    window.removeEventListener('pointerup', this.boundPointerUp);
+    window.removeEventListener('pointercancel', this.boundPointerUp);
+    if (this.renderer) {
+      this.renderer.domElement.removeEventListener('pointerdown', this.boundPointerDown);
+    }
+
+    this.audio.dispose();
+    this.paperTextures.dispose();
+    this.pieceTextureCache.dispose();
+
+    for (const tex of this.loadedTextures) tex.dispose();
+    this.loadedTextures.length = 0;
+
+    for (const geo of this.sharedGeometries) geo.dispose();
+    this.sharedGeometries.length = 0;
+
+    for (const mat of this.sharedMaterials) mat.dispose();
+    this.sharedMaterials.length = 0;
+
+    if (this.rainCanvas) {
+      releaseCanvas(this.rainCanvas);
+      this.rainCanvas = null;
+    }
+
+    if (this.renderer) {
+      if (this.renderer.domElement.parentNode === this.container) {
+        this.container.removeChild(this.renderer.domElement);
+      }
+      this.renderer.dispose();
+      this.renderer = null;
+    }
+  }
+
+  // --- AI Worker ---
+
+  private initAIWorker(): void {
+    try {
+      const worker = new Worker(new URL('../workers/ai.worker.ts', import.meta.url), { type: 'module' });
+      worker.onmessage = (e: MessageEvent<AIWorkerResponse>) => {
+        if (this.disposed) return;
+        const { requestId, action } = e.data;
+
+        if (requestId === this.pendingAiReqId) {
+          this.pendingAiReqId = null;
+          this.isAiThinking = false;
+          if (action && this.engine.phase === GamePhase.Playing && this.engine.currentTurn === PlayerSlot.Player1) {
+            this.executeActionAndAnimate(action);
+          } else {
+            this.emitState();
+          }
+        }
+      };
+      this.aiWorker = worker;
+    } catch {
+      this.aiWorker = null;
+    }
+  }
+
+  private scheduleAIMove(): void {
+    if (!this.engine.rules.isPvE || this.engine.phase !== GamePhase.Playing) return;
+    if (this.engine.currentTurn !== PlayerSlot.Player1) return;
+    if (!this.aiWorker) return;
+
+    this.isAiThinking = true;
+    this.emitState();
+
+    this.aiTimer = window.setTimeout(() => {
+      this.aiTimer = null;
+      if (this.disposed || !this.aiWorker || this.engine.phase !== GamePhase.Playing) {
+        this.isAiThinking = false;
+        this.emitState();
+        return;
+      }
+      const reqId = ++this.workerRequestSeq;
+      this.pendingAiReqId = reqId;
+      const req: AIWorkerRequest = {
+        requestId: reqId,
+        snapshot: this.engine.exportSnapshot(),
+        rules: { ...this.engine.rules },
+        difficulty: this.engine.rules.difficulty
+      };
+      this.aiWorker.postMessage(req);
+    }, 420);
+  }
+
+  private cancelPendingAI(): void {
+    if (this.aiTimer !== null) {
+      window.clearTimeout(this.aiTimer);
+      this.aiTimer = null;
+    }
+    this.pendingAiReqId = null;
+    this.isAiThinking = false;
+  }
+
+  // --- Board Visual Sync (strictly consumes projected board state!) ---
+
+  private getFrontMat(side: Side, rank: PieceRank): MeshStandardMaterial {
+    const key = `${side}_${rank}`;
+    const existing = this.frontMatCache.get(key);
+    if (existing) return existing;
+    const mat = new MeshStandardMaterial({
+      map: this.pieceTextureCache.getFrontTexture(side, rank),
+      roughness: 0.46,
+      metalness: 0.02
+    });
+    this.frontMatCache.set(key, mat);
+    this.sharedMaterials.push(mat);
+    return mat;
+  }
+
+  private rebuildBoardVisuals(): void {
+    while (this.piecesGroup.children.length > 0) {
+      this.piecesGroup.remove(this.piecesGroup.children[0]);
+    }
+    this.visualPieces.clear();
+    this.removingPieces.length = 0;
+
+    // Strictly read from BoardViewProjector so face-down side/rank are NEVER leaked
+    const projected: PieceViewState[] = this.engine.getProjectedBoard();
+    const halfH = BOARD_LAYOUT.pieceHeight * 0.5;
+
+    for (const cell of projected) {
+      if (!cell.isOccupied) continue;
+      const pos = getNodeWorldPos(cell.nodeIndex);
+      const paperY = getPaperHeightAt(pos.x, pos.z);
+      const baseY = paperY + halfH + 0.005;
+
+      const root = new Group();
+      root.position.set(pos.x, baseY, pos.z);
+
+      const pivot = new Group();
+      const bodyMesh = new Mesh(this.pieceBodyGeo, this.pieceBodyMat);
+      bodyMesh.castShadow = true;
+      bodyMesh.receiveShadow = true;
+      pivot.add(bodyMesh);
+
+      const frontMat =
+        cell.isRevealed && cell.visibleSide !== null && cell.visibleRank !== null
+          ? this.getFrontMat(cell.visibleSide, cell.visibleRank)
+          : this.pieceBackMat;
+
+      const frontPlate = new Mesh(this.piecePlateGeo, frontMat);
+      frontPlate.rotation.x = -Math.PI / 2;
+      frontPlate.position.y = halfH + 0.003;
+      frontPlate.receiveShadow = true;
+      pivot.add(frontPlate);
+
+      const backPlate = new Mesh(this.piecePlateGeo, this.pieceBackMat);
+      backPlate.rotation.x = Math.PI / 2;
+      backPlate.position.y = -halfH - 0.003;
+      backPlate.receiveShadow = true;
+      pivot.add(backPlate);
+
+      pivot.rotation.x = cell.isRevealed ? 0 : Math.PI;
+      root.add(pivot);
+
+      const hitbox = new Mesh(this.pieceHitboxGeo, this.hitboxMat);
+      root.add(hitbox);
+
+      this.piecesGroup.add(root);
+      this.visualPieces.set(cell.pieceId, {
+        pieceId: cell.pieceId,
+        nodeIndex: cell.nodeIndex,
+        isRevealed: cell.isRevealed,
+        visibleSide: cell.visibleSide,
+        visibleRank: cell.visibleRank,
+        root,
+        pivot,
+        frontPlate,
+        hitbox,
+        baseY,
+        isFlipping: false,
+        flipProgress: 1,
+        flipFrom: cell.isRevealed ? 0 : Math.PI,
+        flipTo: cell.isRevealed ? 0 : Math.PI,
+        isMoving: false,
+        moveProgress: 1,
+        moveDuration: 0.38,
+        moveWaypoints: [],
+        isSelected: false,
+        liftAmount: 0,
+        isRemoving: false,
+        removeProgress: 0
+      });
+    }
+  }
+
+  private executeActionAndAnimate(action: MoveAction): void {
+    const evt = this.engine.tryExecuteAction(action);
+    if (!evt) return;
+
+    this.clearSelection();
+    this.isAnimatingAction = true;
+
+    if (evt.actionType === ActionType.Flip) {
+      const vp = this.visualPieces.get(evt.attackerPieceId);
+      if (vp && evt.actorSide !== Side.None && evt.attackerRank !== null) {
+        // Assign real front face ONLY now that Core engine has revealed it
+        vp.isRevealed = true;
+        vp.visibleSide = evt.actorSide;
+        vp.visibleRank = evt.attackerRank;
+        vp.frontPlate.material = this.getFrontMat(evt.actorSide, evt.attackerRank);
+        vp.isFlipping = true;
+        vp.flipProgress = 0;
+        vp.flipFrom = Math.PI;
+        vp.flipTo = 0;
+      }
+
+      this.audio.playFlip();
+      if (evt.assignedColors) {
+        const p0Color = this.engine.player0Side === Side.Red ? '红方' : '蓝方';
+        this.showToast(`定色完成：你执${p0Color}`);
+      } else if (evt.flagExposed) {
+        this.audio.playSpecialChime();
+        this.showToast(`军旗暴露！需先清除对方 3 颗地雷`);
+      } else if (evt.attackerRank !== null) {
+        const sideLabel = evt.actorSide === Side.Red ? '红方' : '蓝方';
+        this.showToast(`${sideLabel}翻开「${RANK_LABELS[evt.attackerRank]}」`);
+      }
+
+      window.setTimeout(() => this.onActionAnimComplete(evt), 380);
+    } else {
+      const attackerVp = this.visualPieces.get(evt.attackerPieceId);
+      const defenderVp = evt.defenderPieceId >= 0 ? this.visualPieces.get(evt.defenderPieceId) : undefined;
+      const waypoints = evt.path.map((nodeIdx) => {
+        const p = getNodeWorldPos(nodeIdx);
+        return new Vector3(p.x, getPaperHeightAt(p.x, p.z) + BOARD_LAYOUT.pieceHeight * 0.5 + 0.005, p.z);
+      });
+
+      const dur = Math.min(0.58, Math.max(0.35, 0.24 + evt.path.length * 0.075));
+      if (attackerVp && waypoints.length >= 2) {
+        attackerVp.nodeIndex = evt.toNode;
+        attackerVp.isMoving = true;
+        attackerVp.moveProgress = 0;
+        attackerVp.moveDuration = dur;
+        attackerVp.moveWaypoints = waypoints;
+        attackerVp.baseY = waypoints[waypoints.length - 1].y;
+      }
+
+      this.audio.playSlide(dur);
+
+      window.setTimeout(() => {
+        if (evt.outcome === CombatOutcome.AttackerWins && defenderVp) {
+          this.removeVisualPiece(defenderVp);
+          this.audio.playCapture();
+          if (evt.defenderRank === PieceRank.Landmine) {
+            this.audio.playSpecialChime();
+            this.showToast('排雷成功！');
+          } else if (evt.defenderRank === PieceRank.Flag) {
+            this.audio.playSpecialChime();
+          }
+          this.spawnBurst(evt.toNode, 0xffd54f);
+        } else if (evt.outcome === CombatOutcome.DefenderWins && attackerVp) {
+          this.removeVisualPiece(attackerVp);
+          this.audio.playCapture();
+          this.spawnBurst(evt.toNode, 0xef5350);
+        } else if (evt.outcome === CombatOutcome.BothDestroyed) {
+          if (attackerVp) this.removeVisualPiece(attackerVp);
+          if (defenderVp) this.removeVisualPiece(defenderVp);
+          this.audio.playExplosion();
+          this.spawnBurst(evt.toNode, 0xff7043);
+          this.showToast('同归于尽！');
+        } else {
+          this.audio.playFlip();
+        }
+
+        this.onActionAnimComplete(evt);
+      }, dur * 1000);
+    }
+
+    this.emitState();
+  }
+
+  private onActionAnimComplete(evt: BattleEvent): void {
+    this.isAnimatingAction = false;
+    if (evt.resultingPhase !== GamePhase.Playing) {
+      this.audio.playResult(evt.resultingPhase === GamePhase.Player0Win);
+      this.emitState();
+      return;
+    }
+
+    this.emitState();
+    if (this.engine.rules.isPvE && this.engine.currentTurn === PlayerSlot.Player1) {
+      this.scheduleAIMove();
+    }
+  }
+
+  private removeVisualPiece(vp: VisualPiece): void {
+    this.visualPieces.delete(vp.pieceId);
+    vp.isRemoving = true;
+    vp.removeProgress = 0;
+    this.removingPieces.push(vp);
+  }
+
+  private spawnBurst(nodeIndex: number, colorHex: number): void {
+    const pos = getNodeWorldPos(nodeIndex);
+    const mat = new MeshBasicMaterial({
+      color: colorHex,
+      transparent: true,
+      opacity: 0.9,
+      depthWrite: false
+    });
+    const mesh = new Mesh(this.burstGeo, mat);
+    mesh.position.set(pos.x, getPaperHeightAt(pos.x, pos.z) + 0.04, pos.z);
+    this.scene.add(mesh);
+    this.bursts.push({ mesh, progress: 0 });
+  }
+
+  // --- Selection, Legal Highlights & Hints ---
+
+  private selectNode(nodeIndex: number): void {
+    this.clearSelection();
+    this.selectedNode = nodeIndex;
+    const pos = getNodeWorldPos(nodeIndex);
+    this.selectedRing.position.set(pos.x, getPaperHeightAt(pos.x, pos.z) + 0.016, pos.z);
+    this.selectedRing.visible = true;
+
+    for (const vp of this.visualPieces.values()) {
+      vp.isSelected = vp.nodeIndex === nodeIndex;
+    }
+
+    const projected = this.engine.getProjectedBoard();
+    const legal = this.engine.getLegalActionsForCurrentTurn();
+    for (const act of legal) {
+      if (act.type === ActionType.Move && act.fromNode === nodeIndex) {
+        this.legalTargetsForSelected.add(act.toNode);
+        const isEnemy = projected[act.toNode]?.isOccupied;
+        if (isEnemy) {
+          const atk = this.attackMarkers.get(act.toNode);
+          if (atk) atk.visible = true;
+        } else {
+          const marker = this.nodeMarkers.get(act.toNode);
+          if (marker) marker.visible = true;
+        }
+      }
+    }
+    this.audio.playSelect();
+  }
+
+  private clearSelection(): void {
+    this.selectedNode = null;
+    this.selectedRing.visible = false;
+    for (const vp of this.visualPieces.values()) {
+      vp.isSelected = false;
+    }
+    for (const idx of this.legalTargetsForSelected) {
+      const marker = this.nodeMarkers.get(idx);
+      if (marker) marker.visible = false;
+      const atk = this.attackMarkers.get(idx);
+      if (atk) atk.visible = false;
+    }
+    this.legalTargetsForSelected.clear();
+  }
+
+  private showToast(text: string): void {
+    this.lastToast = text;
+    this.onToast?.(text);
+  }
+
+  // --- Pointer & Long-Press Input ---
+
+  private pickNodeIndex(event: PointerEvent): number | null {
+    if (!this.renderer) return null;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.pointerNDC.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointerNDC.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(this.pointerNDC, this.cameraRig.camera);
+    const hits = this.raycaster.intersectObjects(this.nodeHitboxes, false);
+    if (hits.length === 0) return null;
+    return hits[0].object.userData.nodeIndex as number;
+  }
+
+  private handlePointerDown(event: PointerEvent): void {
+    this.audio.unlock();
+    if (this.cameraRig.viewMode !== 'play') return;
+
+    this.pressDidLongTrigger = false;
+    this.pressStartPos = { x: event.clientX, y: event.clientY };
+    this.clearPressTimer();
+
+    const nodeIdx = this.pickNodeIndex(event);
+    if (nodeIdx === null) return;
+
+    // Schedule long-press check for large Rank Card (only on revealed pieces!)
+    const projected = this.engine.getProjectedBoard()[nodeIdx];
+    if (projected && projected.isOccupied && projected.isRevealed && projected.visibleSide !== null && projected.visibleRank !== null) {
+      this.pressTimer = window.setTimeout(() => {
+        this.pressTimer = null;
+        this.pressDidLongTrigger = true;
+        this.audio.playSelect();
+        this.onRankCard?.({
+          side: projected.visibleSide!,
+          rank: projected.visibleRank!,
+          label: RANK_LABELS[projected.visibleRank!]
+        });
+      }, 420);
+    }
+  }
+
+  private handlePointerMove(event: PointerEvent): void {
+    if (this.pressTimer === null) return;
+    const dx = event.clientX - this.pressStartPos.x;
+    const dy = event.clientY - this.pressStartPos.y;
+    if (dx * dx + dy * dy > 144) {
+      this.clearPressTimer();
+    }
+  }
+
+  private handlePointerUp(event: PointerEvent): void {
+    const wasLong = this.pressDidLongTrigger;
+    this.clearPressTimer();
+    this.onRankCard?.(null);
+
+    // Ignore clicks/pointerups originating on HUD buttons or modals (prevents click-through!)
+    if (!this.renderer || event.target !== this.renderer.domElement) return;
+    if (wasLong || this.cameraRig.viewMode !== 'play') return;
+    if (this.engine.phase !== GamePhase.Playing || this.isAiThinking || this.isAnimatingAction) return;
+    if (this.engine.rules.isPvE && this.engine.currentTurn !== PlayerSlot.Player0) return;
+
+    const nodeIdx = this.pickNodeIndex(event);
+    if (nodeIdx === null) {
+      this.clearSelection();
+      return;
+    }
+
+    // 1. Clicking a legal target moves the selected piece!
+    if (this.selectedNode !== null && this.legalTargetsForSelected.has(nodeIdx)) {
+      this.executeActionAndAnimate(moveAction(this.selectedNode, nodeIdx));
+      return;
+    }
+
+    // 2. Clicking a face-down piece flips it!
+    const projected = this.engine.getProjectedBoard()[nodeIdx];
+    if (projected && projected.isOccupied && !projected.isRevealed) {
+      this.executeActionAndAnimate(flipAction(nodeIdx));
+      return;
+    }
+
+    // 3. Clicking a revealed friendly piece selects it!
+    const mySide = this.engine.getSideForPlayer(this.engine.currentTurn);
+    if (projected && projected.isOccupied && projected.isRevealed && projected.visibleSide === mySide) {
+      if (this.selectedNode === nodeIdx) {
+        this.clearSelection();
+      } else {
+        this.selectNode(nodeIdx);
+      }
+      return;
+    }
+
+    this.clearSelection();
+  }
+
+  private clearPressTimer(): void {
+    if (this.pressTimer !== null) {
+      window.clearTimeout(this.pressTimer);
+      this.pressTimer = null;
+    }
+  }
+
+  // --- Courtyard Weather & Particles ---
+
+  private preloadCourtyardTextures(): void {
+    for (const preset of WEATHER_PRESETS) {
+      this.textureLoader.load(preset.bgUrl, (tex) => {
+        if (this.disposed) {
+          tex.dispose();
+          return;
+        }
+        tex.colorSpace = SRGBColorSpace;
+        this.loadedTextures.push(tex);
+        this.bgTextureMap.set(preset.id, tex);
+
+        if (preset.id === this.targetPreset.id && !this.bgBackMat.map) {
+          this.bgBackMat.map = tex;
+          this.bgBackMat.needsUpdate = true;
+        }
+        if (preset.id === this.targetPreset.id && this.weatherLerp < 1) {
+          this.bgFrontMat.map = tex;
+          this.bgFrontMat.needsUpdate = true;
+        }
+      });
+    }
+  }
+
+  private buildRainParticles(): void {
+    const count = 220;
+    const positions = new Float32Array(count * 3);
+    const velocities = new Float32Array(count);
+
+    for (let i = 0; i < count; i++) {
+      positions[i * 3] = (Math.random() - 0.5) * 28;
+      positions[i * 3 + 1] = Math.random() * 14 + 0.5;
+      positions[i * 3 + 2] = (Math.random() - 0.5) * 24 - 3;
+      velocities[i] = 10 + Math.random() * 7;
+    }
+
+    const geo = new BufferGeometry();
+    geo.setAttribute('position', new Float32BufferAttribute(positions, 3));
+    this.sharedGeometries.push(geo);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 16;
+    canvas.height = 64;
+    const ctx = canvas.getContext('2d')!;
+    const g = ctx.createLinearGradient(8, 0, 8, 64);
+    g.addColorStop(0, 'rgba(220,235,250,0)');
+    g.addColorStop(0.5, 'rgba(220,235,250,0.75)');
+    g.addColorStop(1, 'rgba(220,235,250,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(6, 0, 4, 64);
+    this.rainCanvas = canvas;
+
+    const tex = new CanvasTexture(canvas);
+    this.loadedTextures.push(tex);
+
+    const mat = new PointsMaterial({
+      map: tex,
+      color: 0xdce9f5,
+      size: 0.42,
+      transparent: true,
+      opacity: this.activePreset.rainOpacity,
+      depthWrite: false
+    });
+    this.sharedMaterials.push(mat);
+
+    const points = new Points(geo, mat);
+    this.rainPoints = points;
+    this.rainMat = mat;
+    this.rainVelocities = velocities;
+    this.scene.add(points);
+  }
+
+  private handleResize(): void {
+    if (!this.renderer) return;
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = this.container.clientHeight || window.innerHeight;
+    this.cameraRig.resize(w, h);
+    this.renderer.setSize(w, h);
+  }
+
+  private sampleCurrentInterpolatedPreset(): WeatherPreset {
+    const t = easeInOutCubic(Math.min(1, this.weatherLerp));
+    const lerpNum = (a: number, b: number) => a + (b - a) * t;
+    const lerpColor = (a: number, b: number) => new Color(a).lerp(new Color(b), t).getHex();
+
+    return {
+      ...this.targetPreset,
+      dirLightColor: lerpColor(this.fromPreset.dirLightColor, this.targetPreset.dirLightColor),
+      dirLightIntensity: lerpNum(this.fromPreset.dirLightIntensity, this.targetPreset.dirLightIntensity),
+      dirLightPos: [
+        lerpNum(this.fromPreset.dirLightPos[0], this.targetPreset.dirLightPos[0]),
+        lerpNum(this.fromPreset.dirLightPos[1], this.targetPreset.dirLightPos[1]),
+        lerpNum(this.fromPreset.dirLightPos[2], this.targetPreset.dirLightPos[2])
+      ],
+      hemiSkyColor: lerpColor(this.fromPreset.hemiSkyColor, this.targetPreset.hemiSkyColor),
+      hemiGroundColor: lerpColor(this.fromPreset.hemiGroundColor, this.targetPreset.hemiGroundColor),
+      hemiIntensity: lerpNum(this.fromPreset.hemiIntensity, this.targetPreset.hemiIntensity),
+      lampColor: lerpColor(this.fromPreset.lampColor, this.targetPreset.lampColor),
+      lampIntensity: lerpNum(this.fromPreset.lampIntensity, this.targetPreset.lampIntensity),
+      exposure: lerpNum(this.fromPreset.exposure, this.targetPreset.exposure),
+      rainOpacity: lerpNum(this.fromPreset.rainOpacity, this.targetPreset.rainOpacity)
+    };
+  }
+
+  private applyPresetInstant(p: WeatherPreset): void {
+    this.dirLight.color.setHex(p.dirLightColor);
+    this.dirLight.intensity = p.dirLightIntensity;
+    this.dirLight.position.set(...p.dirLightPos);
+    this.hemiLight.color.setHex(p.hemiSkyColor);
+    this.hemiLight.groundColor.setHex(p.hemiGroundColor);
+    this.hemiLight.intensity = p.hemiIntensity;
+    this.lampLight.color.setHex(p.lampColor);
+    this.lampLight.intensity = p.lampIntensity;
+    if (this.scene.background instanceof Color) {
+      this.scene.background.setHex(p.fogColor);
+    }
+    this.bgBackMat.color.setHex(p.bgTint);
+    this.bgFrontMat.color.setHex(p.bgTint);
+    if (this.renderer) this.renderer.toneMappingExposure = p.exposure;
+    if (this.rainMat) this.rainMat.opacity = p.rainOpacity;
+  }
+
+  private updateWeather(dt: number): void {
+    if (this.weatherLerp >= 1) {
+      if (this.targetPreset.lampIntensity > 0.5) {
+        this.flameTime += dt;
+        const flicker = 1 + Math.sin(this.flameTime * 7.3) * 0.03 + Math.cos(this.flameTime * 13.1) * 0.02;
+        this.lampLight.intensity = this.targetPreset.lampIntensity * flicker;
+      }
+      return;
+    }
+
+    this.weatherLerp = Math.min(1, this.weatherLerp + dt / this.weatherDuration);
+    const t = easeInOutCubic(this.weatherLerp);
+    const sample = this.sampleCurrentInterpolatedPreset();
+    this.applyPresetInstant(sample);
+
+    this.bgFrontMat.opacity = t;
+    if (this.weatherLerp >= 1) {
+      const targetTex = this.bgTextureMap.get(this.targetPreset.id);
+      if (targetTex) {
+        this.bgBackMat.map = targetTex;
+        this.bgBackMat.needsUpdate = true;
+      }
+      this.bgFrontMat.opacity = 0;
+    }
+  }
+
+  private updateAnimations(dt: number): void {
+    // Piece flips & path-snapping moves
+    for (const p of this.visualPieces.values()) {
+      if (p.isFlipping) {
+        p.flipProgress = Math.min(1, p.flipProgress + dt / 0.34);
+        const eased = easeOutBackGentle(p.flipProgress);
+        p.pivot.rotation.x = p.flipFrom + (p.flipTo - p.flipFrom) * Math.min(1, eased);
+        p.root.position.y = p.baseY + Math.sin(p.flipProgress * Math.PI) * 0.45;
+        if (p.flipProgress >= 1) {
+          p.pivot.rotation.x = p.flipTo;
+          p.root.position.y = p.baseY;
+          p.isFlipping = false;
+        }
+      }
+
+      if (p.isMoving && p.moveWaypoints.length >= 2) {
+        p.moveProgress = Math.min(1, p.moveProgress + dt / p.moveDuration);
+        const segCount = p.moveWaypoints.length - 1;
+        const scaled = p.moveProgress * segCount;
+        const idx = Math.min(segCount - 1, Math.floor(scaled));
+        const localT = easeInOutCubic(scaled - idx);
+        const a = p.moveWaypoints[idx];
+        const b = p.moveWaypoints[idx + 1];
+        p.root.position.lerpVectors(a, b, localT);
+        p.root.position.y += Math.sin(localT * Math.PI) * 0.24;
+
+        if (p.moveProgress >= 1) {
+          const end = p.moveWaypoints[p.moveWaypoints.length - 1];
+          p.root.position.copy(end);
+          p.isMoving = false;
+        }
+      } else if (!p.isFlipping) {
+        // Tactile physical lift + subtle scale-up when selected
+        const targetLift = p.isSelected ? 1 : 0;
+        p.liftAmount += (targetLift - p.liftAmount) * Math.min(1, dt * 14);
+        p.root.position.y = p.baseY + p.liftAmount * 0.3;
+        const sc = 1 + p.liftAmount * 0.065;
+        p.root.scale.set(sc, sc, sc);
+      }
+    }
+
+    // Removed pieces shrink smoothly away
+    for (let i = this.removingPieces.length - 1; i >= 0; i--) {
+      const vp = this.removingPieces[i];
+      vp.removeProgress = Math.min(1, vp.removeProgress + dt / 0.26);
+      const s = Math.max(0.01, 1 - vp.removeProgress);
+      vp.root.scale.set(s, s, s);
+      vp.root.position.y = vp.baseY + vp.removeProgress * 0.35;
+      if (vp.removeProgress >= 1) {
+        this.piecesGroup.remove(vp.root);
+        this.removingPieces.splice(i, 1);
+      }
+    }
+
+    // Combat pulse burst rings
+    for (let i = this.bursts.length - 1; i >= 0; i--) {
+      const b = this.bursts[i];
+      b.progress = Math.min(1, b.progress + dt / 0.42);
+      const s = 1 + b.progress * 2.2;
+      b.mesh.scale.set(s, 1, s);
+      (b.mesh.material as MeshBasicMaterial).opacity = (1 - b.progress) * 0.85;
+      if (b.progress >= 1) {
+        this.scene.remove(b.mesh);
+        (b.mesh.material as MeshBasicMaterial).dispose();
+        this.bursts.splice(i, 1);
+      }
+    }
+  }
+
+  private updateRain(dt: number): void {
+    if (!this.rainPoints || !this.rainMat || this.rainMat.opacity <= 0.01) return;
+    const posAttr = this.rainPoints.geometry.getAttribute('position');
+    const arr = posAttr.array as Float32Array;
+    for (let i = 0; i < this.rainVelocities.length; i++) {
+      arr[i * 3 + 1] -= this.rainVelocities[i] * dt;
+      if (arr[i * 3 + 1] < 0.2) arr[i * 3 + 1] = 13 + Math.random() * 2;
+    }
+    posAttr.needsUpdate = true;
+  }
+
+  private emitState(): void {
+    this.onStateChange?.({
+      activePreset: this.targetPreset.id,
+      viewMode: this.cameraRig.viewMode,
+      phase: this.engine.phase,
+      endReason: this.engine.endReason,
+      currentTurn: this.engine.currentTurn,
+      player0Side: this.engine.player0Side,
+      player1Side: this.engine.player1Side,
+      isAiThinking: this.isAiThinking,
+      canUndo: this.engine.rules.allowUndo && this.engine.undoHistoryCount > 0 && !this.isAiThinking,
+      difficulty: this.engine.rules.difficulty,
+      stats: { ...this.engine.stats },
+      remainingRedMines: this.engine.countRemainingMines(Side.Red),
+      remainingBlueMines: this.engine.countRemainingMines(Side.Blue),
+      lastToast: this.lastToast
+    });
+  }
+
+  private loop = (now: number): void => {
+    if (this.disposed || !this.renderer) return;
+    const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
+    this.lastTime = now;
+
+    this.updateWeather(dt);
+    this.updateAnimations(dt);
+    this.updateRain(dt);
+    this.cameraRig.update(dt);
+
+    this.renderer.render(this.scene, this.cameraRig.camera);
+    this.rafId = requestAnimationFrame(this.loop);
+  };
+}

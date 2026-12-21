@@ -1,0 +1,207 @@
+:root {
+  --ink-gold: #e7c27d;
+  --ink-gold-bright: #ffe1a3;
+  --parchment: #fbf2de;
+  --parchment-dim: #e1cfac;
+  --wood-glass: rgba(31, 22, 16, 0.78);
+  --wood-glass-strong: rgba(28, 20, 14, 0.9);
+  --lacquer-red: linear-gradient(180deg, rgba(138, 52, 34, 0.88) 0%, rgba(78, 25, 16, 0.94) 100%);
+  --lacquer-jade: linear-gradient(180deg, rgba(46, 86, 74, 0.88) 0%, rgba(25, 50, 42, 0.94) 100%);
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.junqi-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  color: var(--parchment);
+  background: linear-gradient(180deg, rgba(66, 49, 35, 0.88) 0%, rgba(40, 29, 21, 0.92) 100%);
+  border: 1.5px solid rgba(231, 194, 125, 0.36);
+  border-radius: 12px;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 240, 205, 0.2),
+    0 6px 18px rgba(0, 0, 0, 0.34);
+  transition: transform 0.14s ease, border-color 0.18s ease, box-shadow 0.18s ease, background 0.18s ease;
+}
+
+.junqi-btn:hover:not(:disabled) {
+  border-color: var(--ink-gold-bright);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 244, 214, 0.3),
+    0 8px 22px rgba(0, 0, 0, 0.42);
+  transform: translateY(-1px);
+}
+
+.junqi-btn:active:not(:disabled) {
+  transform: translateY(1px) scale(0.98);
+}
+
+.junqi-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
+.junqi-btn-primary {
+  background: var(--lacquer-red);
+  border: 1.5px solid rgba(232, 196, 132, 0.68);
+  color: #fbf1db;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  text-shadow: 0 1px 2px rgba(20, 6, 2, 0.55);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 224, 172, 0.28),
+    inset 0 -2px 6px rgba(32, 8, 4, 0.35),
+    0 12px 30px rgba(10, 4, 2, 0.52);
+}
+
+.junqi-btn-jade {
+  background: var(--lacquer-jade);
+  border: 1.5px solid rgba(176, 206, 188, 0.56);
+  color: #ebf5ee;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  text-shadow: 0 1px 2px rgba(6, 18, 14, 0.55);
+  box-shadow:
+    inset 0 1px 0 rgba(212, 240, 224, 0.22),
+    inset 0 -2px 6px rgba(8, 22, 18, 0.35),
+    0 12px 30px rgba(4, 12, 9, 0.48);
+}
+
+.junqi-btn-danger {
+  background: linear-gradient(180deg, rgba(138, 44, 38, 0.9) 0%, rgba(92, 26, 22, 0.94) 100%);
+  border-color: rgba(255, 168, 160, 0.45);
+  color: #ffecea;
+}
+
+.junqi-btn-chip {
+  padding: 6px 14px;
+  border-radius: 9px;
+  font-size: 14px;
+  background: rgba(54, 40, 28, 0.72);
+  border-color: rgba(231, 194, 125, 0.26);
+  box-shadow: inset 0 1px 0 rgba(255, 236, 196, 0.12);
+}
+
+.junqi-btn-chip-active {
+  background: linear-gradient(180deg, #996131 0%, #70431f 100%);
+  border-color: var(--ink-gold-bright);
+  color: #fff8ea;
+}
+
+.junqi-dock {
+  background: var(--wood-glass);
+  border: 1px solid rgba(231, 194, 125, 0.3);
+  border-radius: 16px;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 238, 200, 0.14),
+    0 12px 30px rgba(0, 0, 0, 0.38);
+}
+
+.junqi-icon-btn {
+  width: 48px;
+  height: 44px;
+  padding: 0;
+  border-radius: 12px;
+}
+
+.junqi-dock-vertical {
+  position: fixed;
+  z-index: 10;
+  right: max(18px, env(safe-area-inset-right));
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  padding: 12px 10px;
+  min-width: 82px;
+}
+
+.junqi-dock-vertical .junqi-btn {
+  width: 100%;
+  padding: 11px 12px;
+  font-size: 15px;
+}
+
+.junqi-dock-vertical .junqi-icon-btn {
+  height: 46px;
+}
+
+.junqi-dock-horizontal {
+  position: fixed;
+  z-index: 10;
+  left: 50%;
+  top: max(10px, env(safe-area-inset-top));
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+}
+
+.junqi-dock-horizontal .junqi-btn {
+  padding: 8px 14px;
+  font-size: 14px;
+}
+
+.junqi-dock-horizontal .junqi-icon-btn {
+  width: 42px;
+  height: 36px;
+  padding: 0;
+}
+
+.junqi-modal-backdrop {
+  position: fixed;
+  z-index: 40;
+  inset: 0;
+  background: rgba(12, 8, 5, 0.62);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+
+.junqi-modal-card {
+  position: relative;
+  width: min(460px, 94vw);
+  max-height: 86vh;
+  overflow-y: auto;
+  padding: 24px 24px 22px;
+  border-radius: 20px;
+  background: linear-gradient(180deg, rgba(44, 32, 23, 0.96) 0%, rgba(30, 22, 16, 0.97) 100%);
+  border: 1.5px solid rgba(231, 194, 125, 0.42);
+  color: var(--parchment);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 240, 205, 0.16),
+    0 24px 60px rgba(0, 0, 0, 0.6);
+}
+
+.junqi-close-btn {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: 50%;
+  font-size: 20px;
+  line-height: 1;
+}
