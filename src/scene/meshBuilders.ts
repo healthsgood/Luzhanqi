@@ -1,94 +1,27 @@
 import {
   BoxGeometry,
   BufferGeometry,
-  CylinderGeometry,
   ExtrudeGeometry,
   Group,
-  LatheGeometry,
   Mesh,
   MeshBasicMaterial,
-  MeshPhysicalMaterial,
   MeshStandardMaterial,
   PlaneGeometry,
   Shape,
   Vector2
 } from 'three';
 import { BOARD_LAYOUT, getPaperHeightAt } from './boardLayout';
-import { PaperBoardTextureSet, TableTextureSet } from './proceduralTextures';
-
-export function buildWoodenTable(textures: TableTextureSet): Group {
-  const group = new Group();
-  group.name = 'WoodenTable';
-
-  const { tableWidth, tableDepth, tableThickness } = BOARD_LAYOUT;
-
-  const topMat = new MeshStandardMaterial({
-    map: textures.map,
-    normalMap: textures.normalMap,
-    normalScale: new Vector2(1.25, 1.25),
-    roughnessMap: textures.roughnessMap,
-    roughness: 0.92,
-    metalness: 0.01
-  });
-
-  // Main tabletop surface at y = 0
-  const topGeo = new BoxGeometry(tableWidth, tableThickness, tableDepth);
-  const topMesh = new Mesh(topGeo, topMat);
-  topMesh.position.y = -tableThickness * 0.5;
-  topMesh.receiveShadow = true;
-  topMesh.castShadow = false;
-  group.add(topMesh);
-
-  // Weathered lighter oak/pine trim rail around tabletop edges
-  const railMat = new MeshStandardMaterial({
-    color: 0x7c5c36,
-    roughness: 0.88,
-    metalness: 0.02
-  });
-
-  const railThickness = 0.28;
-  const railHeight = tableThickness + 0.08;
-
-  const railFBGeo = new BoxGeometry(tableWidth + railThickness * 2, railHeight, railThickness);
-  const northRail = new Mesh(railFBGeo, railMat);
-  northRail.position.set(0, -railHeight * 0.5 + 0.03, -(tableDepth * 0.5 + railThickness * 0.5));
-  northRail.receiveShadow = true;
-  group.add(northRail);
-
-  const southRail = new Mesh(railFBGeo, railMat);
-  southRail.position.set(0, -railHeight * 0.5 + 0.03, tableDepth * 0.5 + railThickness * 0.5);
-  southRail.receiveShadow = true;
-  group.add(southRail);
-
-  const railLRGeo = new BoxGeometry(railThickness, railHeight, tableDepth);
-  const westRail = new Mesh(railLRGeo, railMat);
-  westRail.position.set(-(tableWidth * 0.5 + railThickness * 0.5), -railHeight * 0.5 + 0.03, 0);
-  westRail.receiveShadow = true;
-  group.add(westRail);
-
-  const eastRail = new Mesh(railLRGeo, railMat);
-  eastRail.position.set(tableWidth * 0.5 + railThickness * 0.5, -railHeight * 0.5 + 0.03, 0);
-  eastRail.receiveShadow = true;
-  group.add(eastRail);
-
-  // Grounded apron & sturdy dark table legs beneath
-  const apronGeo = new BoxGeometry(tableWidth * 0.86, 1.5, tableDepth * 0.86);
-  const apronMesh = new Mesh(apronGeo, railMat);
-  apronMesh.position.y = -tableThickness - 0.75;
-  group.add(apronMesh);
-
-  return group;
-}
+import { PaperBoardTextureSet } from './proceduralTextures';
 
 export function buildFoldedPaperBoard(textures: PaperBoardTextureSet): Group {
   const group = new Group();
   group.name = 'FoldedPaperBoard';
 
   const { paperWidth, paperDepth } = BOARD_LAYOUT;
-  const segX = 56;
-  const segZ = 84;
+  const segX = 40;
+  const segZ = 60;
 
-  // Soft natural drop shadow directly on the dirt ground (no sharp artificial rectangle!)
+  // Soft natural drop shadow directly on the dirt ground using the paper's frayed alpha silhouette
   const shadowGeo = new PlaneGeometry(paperWidth + 0.04, paperDepth + 0.04);
   shadowGeo.rotateX(-Math.PI / 2);
   const shadowMat = new MeshBasicMaterial({
@@ -133,99 +66,14 @@ export function buildFoldedPaperBoard(textures: PaperBoardTextureSet): Group {
   return group;
 }
 
-export interface KeroseneLampHandle {
-  group: Group;
-  setGlow: (intensity: number) => void;
-}
-
-export function buildKeroseneLamp(): KeroseneLampHandle {
-  const group = new Group();
-  group.name = 'KeroseneLamp';
-
-  // Aged brass / dark bronze base
-  const brassMat = new MeshStandardMaterial({
-    color: 0x8b6b3a,
-    roughness: 0.36,
-    metalness: 0.65
-  });
-
-  const basePts = [
-    new Vector2(0.0, 0.0),
-    new Vector2(0.72, 0.0),
-    new Vector2(0.68, 0.14),
-    new Vector2(0.55, 0.34),
-    new Vector2(0.62, 0.56),
-    new Vector2(0.46, 0.78),
-    new Vector2(0.32, 0.88),
-    new Vector2(0.32, 1.02),
-    new Vector2(0.24, 1.08)
-  ];
-  const baseGeo = new LatheGeometry(basePts, 28);
-  const baseMesh = new Mesh(baseGeo, brassMat);
-  baseMesh.castShadow = true;
-  baseMesh.receiveShadow = true;
-  group.add(baseMesh);
-
-  // Subtle brass collar ring
-  const collarGeo = new CylinderGeometry(0.34, 0.36, 0.16, 24);
-  const collarMesh = new Mesh(collarGeo, brassMat);
-  collarMesh.position.y = 1.06;
-  collarMesh.castShadow = true;
-  group.add(collarMesh);
-
-  // Warm flame core
-  const flameMat = new MeshStandardMaterial({
-    color: 0xffd27a,
-    emissive: 0xff8c2b,
-    emissiveIntensity: 0.0,
-    roughness: 0.2,
-    metalness: 0.0
-  });
-  const flameGeo = new CylinderGeometry(0.04, 0.11, 0.34, 16);
-  const flameMesh = new Mesh(flameGeo, flameMat);
-  flameMesh.position.y = 1.32;
-  group.add(flameMesh);
-
-  // Glass chimney
-  const glassPts = [
-    new Vector2(0.29, 1.08),
-    new Vector2(0.44, 1.48),
-    new Vector2(0.42, 1.88),
-    new Vector2(0.24, 2.38),
-    new Vector2(0.24, 2.75)
-  ];
-  const glassGeo = new LatheGeometry(glassPts, 28);
-  const glassMat = new MeshPhysicalMaterial({
-    color: 0xfff3dc,
-    emissive: 0xff9a3c,
-    emissiveIntensity: 0.0,
-    roughness: 0.14,
-    metalness: 0.0,
-    transparent: true,
-    opacity: 0.34,
-    depthWrite: false
-  });
-  const glassMesh = new Mesh(glassGeo, glassMat);
-  group.add(glassMesh);
-
-  return {
-    group,
-    setGlow: (intensity: number) => {
-      flameMat.emissiveIntensity = intensity * 1.4;
-      glassMat.emissiveIntensity = intensity * 0.35;
-      glassMat.opacity = 0.28 + Math.min(0.22, intensity * 0.08);
-    }
-  };
-}
-
 export function buildCurvedCourtyardSweep(): BufferGeometry {
   // Seamless L-shaped photography studio cyclorama sweep aligned to the real dirt/wall horizon:
   // - Bottom section (v: 0.00 -> 0.24): flat horizontal courtyard dirt ground at y = 0
-  // - Middle section (v: 0.24 -> 0.30): tight smooth curve right at the ground-wall seam (radius = 2.8)
-  // - Upper section  (v: 0.30 -> 1.00): 100% straight vertical wall so broom, door, jars & bricks never bend!
+  // - Middle section (v: 0.24 -> 0.30): tight smooth curve right at the ground-wall seam (radius = 2.6)
+  // - Upper section  (v: 0.30 -> 1.00): 100% straight vertical wall so broom, door, jars & bricks never bend
   const width = 54;
-  const segX = 16;
-  const segV = 56;
+  const segX = 8;
+  const segV = 40;
 
   const flatEndZ = -10.5;
   const flatStartZ = 14.5;
@@ -241,24 +89,21 @@ export function buildCurvedCourtyardSweep(): BufferGeometry {
 
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i);
-    const v = uv.getY(i); // 0 = bottom of photo (ground), 1 = top of photo (sky/roof)
+    const v = uv.getY(i);
 
     let y = 0;
     let z = 0;
 
     if (v <= 0.24) {
-      // Flat horizontal dirt ground plane right under the paper board
       const t = v / 0.24;
       y = 0;
       z = flatStartZ + (flatEndZ - flatStartZ) * t;
     } else if (v <= 0.30) {
-      // Tight, subtle 90° curve tucked cleanly at the real wall-to-ground base
       const t = (v - 0.24) / 0.06;
       const angle = -Math.PI * 0.5 + t * (Math.PI * 0.5);
       z = curveCenterZ - Math.cos(angle) * curveRadius;
       y = curveCenterY + Math.sin(angle) * curveRadius;
     } else {
-      // Perfectly straight vertical backdrop wall (zero distortion on broom/door/wall!)
       const t = (v - 0.30) / 0.70;
       z = wallZ;
       y = curveCenterY + (wallTopY - curveCenterY) * t;

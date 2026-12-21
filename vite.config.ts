@@ -7,10 +7,22 @@ export default defineConfig({
     solid(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['art/*.webp', 'icons/*.png'],
+      includeAssets: ['icons/*.png'],
       workbox: {
-        globPatterns: ['**/*.{js,css,html,png,webp,jpeg,svg,webmanifest}'],
-        maximumFileSizeToCacheInBytes: 3 * 1024 * 1024
+        globPatterns: ['**/*.{js,css,html,svg,webmanifest}', 'icons/*.png'],
+        runtimeCaching: [
+          {
+            urlPattern: /\/art\/.*\.webp$/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'courtyard-art-cache',
+              expiration: {
+                maxEntries: 6,
+                maxAgeSeconds: 60 * 60 * 24 * 30
+              }
+            }
+          }
+        ]
       },
       manifest: {
         name: '军棋',
