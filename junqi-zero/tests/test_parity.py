@@ -136,3 +136,28 @@ def test_mini_training_and_onnx_export(tmp_path: Path, arch: str) -> None:
     onnx_fp16 = export_checkpoint_to_onnx(ckpt, tmp_path / f"junqi_{arch}_fp16.onnx", fp16=True)
     assert onnx_fp32.exists() and onnx_fp32.stat().st_size > 10_000
     assert onnx_fp16.exists() and onnx_fp16.stat().st_size < onnx_fp32.stat().st_size
+
+    # Verify seamless --resume compatibility with saved checkpoints
+    if arch == "transformer":
+        resumed = train_loop(
+            TrainConfig(
+                run_dir=str(tmp_path / f"run_{arch}"),
+                device="cpu",
+                iterations=1,
+                parallel_games=2,
+                determinizations=2,
+                sims_per_det=4,
+                max_total_steps=80,
+                batch_size=16,
+                train_steps_per_iter=2,
+                arch=arch,
+                channels=32,
+                num_blocks=2,
+                num_heads=4,
+                seed=78,
+                resume=str(ckpt),
+            )
+        )
+        assert resumed.exists()
+        saved = torch.load(resumed, map_location="cpu", weights_only=False)
+        assert saved["iteration"] == 2

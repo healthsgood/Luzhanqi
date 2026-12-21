@@ -23,6 +23,8 @@ def load_model(ckpt_path: str, device: torch.device) -> JunqiZeroNet:
     cfg = ModelConfig(**ckpt["model_config"])
     model = JunqiZeroNet(cfg).to(device)
     model.load_state_dict(ckpt["model"])
+    if device.type in ("mps", "cuda"):
+        model = model.half()
     model.eval()
     return model
 
