@@ -43,7 +43,7 @@ import { BattleEvent, flipAction, GameRulesConfig, MatchStats, moveAction, MoveA
 import { AIWorkerRequest, AIWorkerResponse } from '../workers/ai.worker';
 import { BOARD_LAYOUT, getNodeWorldPos, getPaperHeightAt } from './boardLayout';
 import { CameraViewMode, FixedCameraRig } from './cameraRig';
-import { loadSavedMatch, loadSavedRules, saveMatch, saveRules } from './persistence';
+import { loadLastMove, loadSavedMatch, loadSavedRules, saveLastMove, saveMatch, saveRules } from './persistence';
 import { SpecialEffectsManager } from './specialEffects';
 import {
   buildCurvedCourtyardSweep,
@@ -110,9 +110,13 @@ interface VisualPiece {
   // Selection lift state
   isSelected: boolean;
   liftAmount: number;
-  // Destruction shrink animation
+  // Destruction / knock-off physics animation
   isRemoving: boolean;
   removeProgress: number;
+  removeVel: Vector3;
+  removeSpin: Vector3;
+  // Victory bounce / impact pop
+  popTimer: number;
 }
 
 interface PulseBurst {
@@ -179,6 +183,7 @@ export class JunqiSceneController {
 
   // Interactive board pieces & node hitboxes
   private readonly piecesGroup = new Group();
+  private readonly lastMoveGroup = new Group();
   private readonly visualPieces = new Map<number, VisualPiece>();
   private readonly removingPieces: VisualPiece[] = [];
   private readonly nodeHitboxes: Mesh[] = [];
@@ -295,6 +300,7 @@ export class JunqiSceneController {
     // Worn folded paper board resting directly on the courtyard dirt
     this.scene.add(buildFoldedPaperBoard(this.paperTextures));
     this.scene.add(this.piecesGroup);
+    this.scene.add(this.lastMoveGroup);
     this.fx = new SpecialEffectsManager(this.scene);
 
     // Shared piece geometries & materials (Safari-safe <= 25 textures)
@@ -319,7 +325,7 @@ export class JunqiSceneController {
     });
     this.sharedMaterials.push(this.pieceBodyMat, this.pieceBackMat, this.hitboxMat);
 
-    // Soft rectangular selection shadow/glow hugging the piece footprint (replaces chunky yellow ring!)
+    // Soft rectangular selection glow matching the active side's exact last-move path color
     const selGeo = new PlaneGeometry(BOARD_LAYOUT.pieceWidth + 0.26, BOARD_LAYOUT.pieceDepth + 0.24);
     selGeo.rotateX(-Math.PI * 0.5);
     const selTexCanvas = document.createElement('canvas');
@@ -327,17 +333,19 @@ export class JunqiSceneController {
     selTexCanvas.height = 96;
     const sctx = selTexCanvas.getContext('2d')!;
     const sg = sctx.createRadialGradient(64, 48, 20, 64, 48, 60);
-    sg.addColorStop(0, 'rgba(255,214,120,0.42)');
-    sg.addColorStop(0.65, 'rgba(255,200,90,0.28)');
-    sg.addColorStop(1, 'rgba(255,200,90,0)');
+    sg.addColorStop(0, 'rgba(255,255,255,0.68)');
+    sg.addColorStop(0.65, 'rgba(255,255,255,0.42)');
+    sg.addColorStop(1, 'rgba(255,255,255,0)');
     sctx.fillStyle = sg;
     sctx.fillRect(0, 0, 128, 96);
     const selTex = new CanvasTexture(selTexCanvas);
     this.loadedTextures.push(selTex);
     this.sharedGeometries.push(selGeo);
     const selMat = new MeshBasicMaterial({
+      color: 0xd43828,
       map: selTex,
       transparent: true,
+      opacity: 0.78,
       depthWrite: false
     });
     this.sharedMaterials.push(selMat);
@@ -397,13 +405,18 @@ export class JunqiSceneController {
     // Initialize Web Worker for off-main-thread AI search
     this.initAIWorker();
 
-    // Restore saved in-progress match if available, otherwise start fresh random 50-piece face-down match
+    // Restore saved in-progress match & last move route if available
     const saved = loadSavedMatch();
     if (saved) {
       this.engine.importSnapshot(saved);
+      const lastMove = loadLastMove();
+      if (lastMove) {
+        this.showLastMoveIndicator(lastMove);
+      }
     } else {
       this.engine.startNewRandomGame();
       saveMatch(this.engine.exportSnapshot());
+      saveLastMove(null);
     }
     this.rebuildBoardVisuals();
   }
@@ -486,8 +499,11 @@ export class JunqiSceneController {
     this.isAnimatingAction = false;
     this.clearSelection();
     this.fx.clearAll();
+    this.clearLastMoveIndicator();
+    this.cameraRig.setDramaticTilt(false);
     this.engine.startNewRandomGame();
     saveMatch(this.engine.exportSnapshot());
+    saveLastMove(null);
     this.rebuildBoardVisuals();
     this.showToast('新局开始：点击任意暗子翻开定色');
     this.emitState();
@@ -540,8 +556,11 @@ export class JunqiSceneController {
     if (this.engine.undo()) {
       this.clearSelection();
       this.fx.clearAll();
+      this.clearLastMoveIndicator();
+      this.cameraRig.setDramaticTilt(false);
       this.rebuildBoardVisuals();
       saveMatch(this.engine.exportSnapshot());
+      saveLastMove(null);
       this.audio.playSelect();
       this.showToast('已悔棋');
       this.emitState();
@@ -555,6 +574,7 @@ export class JunqiSceneController {
     this.cancelPendingAI();
     this.engine.resign(PlayerSlot.Player0);
     saveMatch(this.engine.exportSnapshot());
+    this.cameraRig.setDramaticTilt(true);
     this.audio.playResult(false);
     this.emitState();
   }
@@ -564,6 +584,7 @@ export class JunqiSceneController {
     this.cancelPendingAI();
     this.engine.agreeDraw();
     saveMatch(this.engine.exportSnapshot());
+    this.cameraRig.setDramaticTilt(true);
     this.showToast('双方求和');
     this.emitState();
   }
@@ -594,6 +615,7 @@ export class JunqiSceneController {
 
     this.audio.dispose();
     this.fx.dispose();
+    this.clearLastMoveIndicator();
     this.paperTextures.dispose();
     this.pieceTextureCache.dispose();
 
@@ -765,7 +787,10 @@ export class JunqiSceneController {
         isSelected: false,
         liftAmount: 0,
         isRemoving: false,
-        removeProgress: 0
+        removeProgress: 0,
+        removeVel: new Vector3(),
+        removeSpin: new Vector3(),
+        popTimer: 0
       });
     }
   }
@@ -775,7 +800,9 @@ export class JunqiSceneController {
     if (!evt) return;
 
     saveMatch(this.engine.exportSnapshot());
+    saveLastMove(evt);
     this.clearSelection();
+    this.showLastMoveIndicator(evt);
     this.isAnimatingAction = true;
 
     if (evt.actionType === ActionType.Flip) {
@@ -846,45 +873,77 @@ export class JunqiSceneController {
 
       window.setTimeout(() => {
         const tp = getNodeWorldPos(evt.toNode);
+        const fp = getNodeWorldPos(evt.fromNode);
         const tPos = new Vector3(tp.x, getPaperHeightAt(tp.x, tp.z) + 0.08, tp.z);
+        const dir = new Vector3(tp.x - fp.x, 0, tp.z - fp.z);
+        if (dir.lengthSq() < 0.001) dir.set(0, 0, -1);
+        dir.normalize();
+        const perp = new Vector3(-dir.z, 0, dir.x);
+
         const defenderSide = evt.actorSide === Side.Red ? Side.Blue : Side.Red;
         const mineClearedNow =
           evt.defenderRank === PieceRank.Landmine &&
           (evt.outcome === CombatOutcome.AttackerWins || evt.outcome === CombatOutcome.BothDestroyed);
 
         if (evt.outcome === CombatOutcome.AttackerWins && defenderVp) {
-          this.removeVisualPiece(defenderVp);
+          // Defender knocked tumbling along the attack vector!
+          this.knockOffPiece(
+            defenderVp,
+            new Vector3(dir.x * 4.8 + perp.x * (Math.random() - 0.5) * 1.8, 3.8, dir.z * 4.8 + perp.z * (Math.random() - 0.5) * 1.8),
+            new Vector3((Math.random() > 0.5 ? 1 : -1) * 10, (Math.random() - 0.5) * 6, (Math.random() > 0.5 ? 1 : -1) * 12)
+          );
+          if (attackerVp) attackerVp.popTimer = 0.28;
+
           if (evt.defenderRank === PieceRank.Landmine) {
-            // 3. Engineer disarms landmine
             this.fx.spawnMineDisarm(tPos);
             this.audio.playMineDisarm();
             this.showToast('排雷成功！');
           } else if (evt.defenderRank === PieceRank.Flag) {
-            // 5. Victory flag capture celebration
             this.fx.spawnVictoryFlag(tPos, evt.actorSide);
             this.audio.playFlagVictory();
           } else {
             this.audio.playCapture();
-            this.spawnBurst(evt.toNode, 0xffd54f);
+            this.fx.spawnEqualClash(tPos);
+            this.triggerShake(0.08, 0.14);
           }
         } else if (evt.outcome === CombatOutcome.DefenderWins && attackerVp) {
-          this.removeVisualPiece(attackerVp);
+          // Attacker bounces backwards off the defender, tumbling away!
+          this.knockOffPiece(
+            attackerVp,
+            new Vector3(-dir.x * 5.2 + perp.x * (Math.random() - 0.5) * 1.6, 4.1, -dir.z * 5.2 + perp.z * (Math.random() - 0.5) * 1.6),
+            new Vector3(-11, (Math.random() - 0.5) * 6, (Math.random() > 0.5 ? 1 : -1) * 10)
+          );
+          if (defenderVp) defenderVp.popTimer = 0.24;
           this.audio.playCapture();
           this.spawnBurst(evt.toNode, 0xef5350);
+          this.triggerShake(0.09, 0.14);
         } else if (evt.outcome === CombatOutcome.BothDestroyed) {
-          if (attackerVp) this.removeVisualPiece(attackerVp);
-          if (defenderVp) this.removeVisualPiece(defenderVp);
+          // Both pieces blast apart violently in opposite tumbling arcs!
+          const sideSign = Math.random() > 0.5 ? 1 : -1;
+          if (attackerVp) {
+            this.knockOffPiece(
+              attackerVp,
+              new Vector3(-dir.x * 4.2 + perp.x * sideSign * 2.8, 5.2, -dir.z * 4.2 + perp.z * sideSign * 2.8),
+              new Vector3(13, 8 * sideSign, -12)
+            );
+          }
+          if (defenderVp) {
+            this.knockOffPiece(
+              defenderVp,
+              new Vector3(dir.x * 4.2 - perp.x * sideSign * 2.8, 5.4, dir.z * 4.2 - perp.z * sideSign * 2.8),
+              new Vector3(-14, -8 * sideSign, 11)
+            );
+          }
           const isBombTrade = evt.attackerRank === PieceRank.Bomb || evt.defenderRank === PieceRank.Bomb;
           if (isBombTrade) {
-            // 2a. Bomb mutual destruction
             this.fx.spawnBombExplosion(tPos);
             this.audio.playExplosion();
             this.triggerShake(0.24, 0.28);
+            this.cameraRig.triggerRollShake(6.0, 0.42);
           } else {
-            // 2b. Equal-rank mutual destruction
             this.fx.spawnEqualClash(tPos);
             this.audio.playEqualClash();
-            this.triggerShake(0.12, 0.16);
+            this.triggerShake(0.14, 0.18);
           }
           this.showToast('同归于尽！');
         } else {
@@ -910,6 +969,7 @@ export class JunqiSceneController {
   private onActionAnimComplete(evt: BattleEvent): void {
     this.isAnimatingAction = false;
     if (evt.resultingPhase !== GamePhase.Playing) {
+      this.cameraRig.setDramaticTilt(true);
       if (evt.resultingReason !== EndReason.FlagCaptured) {
         this.audio.playResult(evt.resultingPhase === GamePhase.Player0Win);
       }
@@ -928,10 +988,15 @@ export class JunqiSceneController {
     this.shakeRemaining = Math.max(this.shakeRemaining, duration);
   }
 
-  private removeVisualPiece(vp: VisualPiece): void {
+  private knockOffPiece(vp: VisualPiece, velocity: Vector3, spin: Vector3): void {
     this.visualPieces.delete(vp.pieceId);
+    vp.isMoving = false;
+    vp.isFlipping = false;
+    vp.isSelected = false;
     vp.isRemoving = true;
     vp.removeProgress = 0;
+    vp.removeVel.copy(velocity);
+    vp.removeSpin.copy(spin);
     this.removingPieces.push(vp);
   }
 
@@ -956,6 +1021,10 @@ export class JunqiSceneController {
     this.selectedNode = nodeIndex;
     const pos = getNodeWorldPos(nodeIndex);
     this.selectedRing.position.set(pos.x, getPaperHeightAt(pos.x, pos.z) + 0.016, pos.z);
+    const mySide = this.engine.getSideForPlayer(this.engine.currentTurn);
+    (this.selectedRing.material as MeshBasicMaterial).color.setHex(
+      mySide === Side.Red ? 0xd43828 : 0x1e60b8
+    );
     this.selectedRing.visible = true;
 
     for (const vp of this.visualPieces.values()) {
@@ -978,6 +1047,88 @@ export class JunqiSceneController {
       }
     }
     this.audio.playSelect();
+  }
+
+  private clearLastMoveIndicator(): void {
+    while (this.lastMoveGroup.children.length > 0) {
+      const child = this.lastMoveGroup.children[0] as Mesh;
+      this.lastMoveGroup.remove(child);
+      child.geometry?.dispose();
+      const mat = child.material as MeshBasicMaterial | undefined;
+      mat?.dispose();
+    }
+  }
+
+  private showLastMoveIndicator(evt: BattleEvent): void {
+    this.clearLastMoveIndicator();
+    const isRed = evt.actorSide === Side.Red;
+    const color = isRed ? 0xd43828 : 0x1e60b8;
+
+    // Unified visual weight matching the selected piece halo (crisp & uniform)
+    const pathOpacity = 0.78;
+    if (evt.actionType === ActionType.Flip) {
+      const p = getNodeWorldPos(evt.fromNode);
+      const geo = new PlaneGeometry(BOARD_LAYOUT.pieceWidth + 0.2, BOARD_LAYOUT.pieceDepth + 0.18);
+      geo.rotateX(-Math.PI * 0.5);
+      const mat = new MeshBasicMaterial({ color, transparent: true, opacity: pathOpacity, depthWrite: false });
+      const mesh = new Mesh(geo, mat);
+      mesh.position.set(p.x, getPaperHeightAt(p.x, p.z) + 0.015, p.z);
+      this.lastMoveGroup.add(mesh);
+      return;
+    }
+
+    // Move route: flat ribbon segments along evt.path (trimmed cleanly at origin ring outer edge!)
+    const path = evt.path;
+    if (path.length >= 2) {
+      const originOuterR = 0.23;
+      const lineMat = new MeshBasicMaterial({ color, transparent: true, opacity: pathOpacity, depthWrite: false });
+      for (let i = 0; i < path.length - 1; i++) {
+        const a = getNodeWorldPos(path[i]);
+        const b = getNodeWorldPos(path[i + 1]);
+        const dx = b.x - a.x;
+        const dz = b.z - a.z;
+        const fullLen = Math.sqrt(dx * dx + dz * dz);
+        if (fullLen < 0.01) continue;
+
+        const ux = dx / fullLen;
+        const uz = dz / fullLen;
+        // Trim start of the first segment so it meets the origin ring's outer rim cleanly (no poking inside!)
+        const startTrim = i === 0 ? Math.min(originOuterR, fullLen * 0.45) : 0;
+        const len = fullLen - startTrim;
+        if (len < 0.02) continue;
+
+        const ax = a.x + ux * startTrim;
+        const az = a.z + uz * startTrim;
+        const mx = (ax + b.x) * 0.5;
+        const mz = (az + b.z) * 0.5;
+
+        const segGeo = new PlaneGeometry(len, 0.16);
+        segGeo.rotateX(-Math.PI * 0.5);
+        const seg = new Mesh(segGeo, lineMat.clone());
+        seg.position.set(mx, getPaperHeightAt(mx, mz) + 0.017, mz);
+        seg.rotation.y = -Math.atan2(dz, dx);
+        this.lastMoveGroup.add(seg);
+      }
+      lineMat.dispose();
+
+      // Origin ring at starting node (exact same color & opacity as the route line)
+      const start = getNodeWorldPos(path[0]);
+      const startGeo = new RingGeometry(0.11, originOuterR, 20);
+      startGeo.rotateX(-Math.PI * 0.5);
+      const startMat = new MeshBasicMaterial({ color, transparent: true, opacity: pathOpacity, depthWrite: false });
+      const startMesh = new Mesh(startGeo, startMat);
+      startMesh.position.set(start.x, getPaperHeightAt(start.x, start.z) + 0.018, start.z);
+      this.lastMoveGroup.add(startMesh);
+    }
+
+    // Destination soft rectangular glow under the landed piece (exact same color & opacity)
+    const end = getNodeWorldPos(evt.toNode);
+    const endGeo = new PlaneGeometry(BOARD_LAYOUT.pieceWidth + 0.2, BOARD_LAYOUT.pieceDepth + 0.18);
+    endGeo.rotateX(-Math.PI * 0.5);
+    const endMat = new MeshBasicMaterial({ color, transparent: true, opacity: pathOpacity, depthWrite: false });
+    const endMesh = new Mesh(endGeo, endMat);
+    endMesh.position.set(end.x, getPaperHeightAt(end.x, end.z) + 0.015, end.z);
+    this.lastMoveGroup.add(endMesh);
   }
 
   private clearSelection(): void {
@@ -1281,22 +1432,37 @@ export class JunqiSceneController {
           p.isMoving = false;
         }
       } else if (!p.isFlipping) {
-        // Tactile physical lift + subtle scale-up when selected
+        // Tactile physical lift + subtle scale-up when selected, or snappy victory impact pop!
         const targetLift = p.isSelected ? 1 : 0;
         p.liftAmount += (targetLift - p.liftAmount) * Math.min(1, dt * 14);
-        p.root.position.y = p.baseY + p.liftAmount * 0.3;
-        const sc = 1 + p.liftAmount * 0.065;
+        let popBoost = 0;
+        let hopBoost = 0;
+        if (p.popTimer > 0) {
+          p.popTimer = Math.max(0, p.popTimer - dt);
+          const pt = 1 - p.popTimer / 0.28;
+          const wave = Math.sin(pt * Math.PI);
+          popBoost = wave * 0.18;
+          hopBoost = wave * 0.22;
+        }
+        p.root.position.y = p.baseY + p.liftAmount * 0.3 + hopBoost;
+        const sc = 1 + p.liftAmount * 0.065 + popBoost;
         p.root.scale.set(sc, sc, sc);
       }
     }
 
-    // Removed pieces shrink smoothly away
+    // Knocked-off pieces fly in a lively tumbling arc with gravity & fade-out shrink
     for (let i = this.removingPieces.length - 1; i >= 0; i--) {
       const vp = this.removingPieces[i];
-      vp.removeProgress = Math.min(1, vp.removeProgress + dt / 0.26);
-      const s = Math.max(0.01, 1 - vp.removeProgress);
+      vp.removeProgress = Math.min(1, vp.removeProgress + dt / 0.44);
+      vp.removeVel.y -= 13.5 * dt;
+      vp.root.position.addScaledVector(vp.removeVel, dt);
+      vp.root.rotation.x += vp.removeSpin.x * dt;
+      vp.root.rotation.y += vp.removeSpin.y * dt;
+      vp.root.rotation.z += vp.removeSpin.z * dt;
+      // Keep full readable size during the first half of flight, then shrink swiftly
+      const shrinkT = Math.max(0, (vp.removeProgress - 0.35) / 0.65);
+      const s = Math.max(0.01, 1 - shrinkT * shrinkT);
       vp.root.scale.set(s, s, s);
-      vp.root.position.y = vp.baseY + vp.removeProgress * 0.35;
       if (vp.removeProgress >= 1) {
         this.piecesGroup.remove(vp.root);
         this.removingPieces.splice(i, 1);

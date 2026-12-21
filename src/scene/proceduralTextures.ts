@@ -277,12 +277,6 @@ export function createPaperBoardTextures(graph: BoardGraph): PaperBoardTextureSe
       ctx.beginPath();
       ctx.arc(cx, cy, 41, 0, Math.PI * 2);
       ctx.stroke();
-
-      ctx.fillStyle = inkRed;
-      ctx.font = 'bold 28px "PingFang SC", "Songti SC", serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('行营', cx, cy + 1);
     } else if (node.type === NodeType.Headquarters) {
       const rw = 122;
       const rh = 76;

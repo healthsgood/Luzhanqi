@@ -10,12 +10,12 @@ export const BOARD_LAYOUT = {
   tableWidth: 14.0,
   tableDepth: 16.0,
   tableThickness: 0.56,
-  pieceWidth: 1.06,
-  pieceDepth: 0.66,
-  pieceHeight: 0.22,
-  hitboxWidth: 1.34,
-  hitboxDepth: 0.86,
-  hitboxHeight: 0.44
+  pieceWidth: 1.24,
+  pieceDepth: 0.76,
+  pieceHeight: 0.25,
+  hitboxWidth: 1.44,
+  hitboxDepth: 0.90,
+  hitboxHeight: 0.48
 } as const;
 
 export interface WorldPos2D {
