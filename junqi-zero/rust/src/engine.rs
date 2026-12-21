@@ -88,6 +88,8 @@ pub struct RulesConfig {
     /// false = Unlimited (uses max_total_steps), true = 70-step no-capture draw
     pub draw_70_enabled: bool,
     pub max_total_steps: u16,
+    /// Optional training cutoff for consecutive non-capture steps (0 = disabled; e.g. 90 in training prevents 360-step idle loops)
+    pub max_no_capture_steps: u16,
 }
 
 impl Default for RulesConfig {
@@ -98,6 +100,7 @@ impl Default for RulesConfig {
             hq_allow_attack: false,
             draw_70_enabled: false,
             max_total_steps: 400,
+            max_no_capture_steps: 0,
         }
     }
 }
@@ -113,14 +116,17 @@ impl RulesConfig {
                 hq_allow_attack: false,
                 draw_70_enabled: false,
                 max_total_steps,
+                max_no_capture_steps: 90,
             }
         } else {
+            let draw_70 = rng.gen_bool(0.5);
             Self {
                 mine_is_smallest: rng.gen_bool(0.5),
                 flag_is_smallest: rng.gen_bool(0.5),
                 hq_allow_attack: rng.gen_bool(0.5),
-                draw_70_enabled: rng.gen_bool(0.5),
+                draw_70_enabled: draw_70,
                 max_total_steps,
+                max_no_capture_steps: if draw_70 { 70 } else { 90 },
             }
         }
     }
@@ -141,6 +147,8 @@ pub struct GameState {
     pub last_to_node: Option<u8>,
     /// Publicly observable dead piece counts: [side_idx (0=Red, 1=Blue)][rank 0..12]
     pub dead_counts: [[u8; 12]; 2],
+    /// Recent quiet-position hashes since last capture/flip for fast 3-fold repetition detection
+    pub recent_hashes: Vec<u64>,
 }
 
 impl GameState {
@@ -187,7 +195,24 @@ impl GameState {
             steps_since_capture: 0,
             last_to_node: None,
             dead_counts: [[0; 12]; 2],
+            recent_hashes: Vec::with_capacity(32),
         }
+    }
+
+    /// Fast deterministic hash of the public board state + current turn (for 3-fold repetition detection).
+    #[inline]
+    pub fn position_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325 ^ (self.current_turn as u64);
+        for idx in 0..NODE_COUNT {
+            let code: u64 = match self.board[idx] {
+                None => 0,
+                Some(p) if !p.is_revealed => 1,
+                Some(p) => 2 + ((Self::side_index(p.side) as u64) << 4) + (p.rank as u64),
+            };
+            h ^= code.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(idx as u64);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
     }
 
     #[inline]
@@ -440,6 +465,8 @@ impl GameState {
             self.total_steps += 1;
             self.steps_since_capture += 1;
             self.last_to_node = Some(from as u8);
+            // Irreversible flip resets repetition history
+            self.recent_hashes.clear();
         } else {
             // Move / capture action
             let actor_side = self.current_side();
@@ -484,6 +511,8 @@ impl GameState {
                     self.total_steps += 1;
                     self.last_to_node = Some(to as u8);
                     self.steps_since_capture = 0;
+                    // Irreversible capture resets repetition history
+                    self.recent_hashes.clear();
                     match outcome {
                         CombatOutcome::AttackerWins => {
                             self.dead_counts[Self::side_index(defender.side)][defender.rank as usize] += 1;
@@ -558,16 +587,84 @@ impl GameState {
 
         if self.rules.draw_70_enabled && self.steps_since_capture >= 70 {
             self.phase = GamePhase::Draw;
+            return;
+        }
+
+        if self.rules.max_no_capture_steps > 0 && self.steps_since_capture >= self.rules.max_no_capture_steps {
+            self.phase = GamePhase::Draw;
+            return;
+        }
+
+        // 3-fold repetition detection on quiet moves -> stops infinite Camp/Road loops in 6 plies!
+        let pos_h = self.position_hash();
+        let seen = self.recent_hashes.iter().filter(|&&x| x == pos_h).count();
+        self.recent_hashes.push(pos_h);
+        if seen >= 2 {
+            self.phase = GamePhase::Draw;
         }
     }
 
-    /// Terminal value from `perspective_slot`'s point of view (+1 win, -1 loss, 0 draw).
+    /// Strict terminal outcome (+1 win, -1 loss, 0 draw).
     #[inline]
     pub fn terminal_value(&self, perspective_slot: u8) -> f32 {
         match self.phase {
             GamePhase::Player0Win => if perspective_slot == 0 { 1.0 } else { -1.0 },
             GamePhase::Player1Win => if perspective_slot == 1 { 1.0 } else { -1.0 },
             GamePhase::Draw | GamePhase::Playing => 0.0,
+        }
+    }
+
+    /// Publicly deducible alive material score for `side` (ZERO cheating: uses only STANDARD_COUNTS - dead_counts).
+    pub fn public_material_score(&self, side: Side) -> f32 {
+        if side == Side::None {
+            return 0.0;
+        }
+        const WEIGHTS: [f32; 12] = [
+            0.0,   // Flag (always alive until game ends)
+            52.0,  // Landmine
+            84.0,  // Bomb
+            68.0,  // Engineer
+            20.0,  // Platoon
+            28.0,  // Company
+            38.0,  // Battalion
+            50.0,  // Regiment
+            64.0,  // Brigade
+            82.0,  // Division
+            100.0, // Corps
+            122.0, // Commander
+        ];
+        let si = Self::side_index(side);
+        let mut total = 0.0f32;
+        for r in 0..12 {
+            let alive = STANDARD_COUNTS[r].saturating_sub(self.dead_counts[si][r]) as f32;
+            total += alive * WEIGHTS[r];
+        }
+        total
+    }
+
+    /// Anti-Draw-Collapse training & MCTS adjudication value:
+    /// - True decisive wins/losses (Flag capture, elimination, stalemate) -> exact +1.0 / -1.0.
+    /// - Truncated/draw games -> soft material & mine-clearing adjudication in [-0.70, +0.65]
+    ///   plus slight draw contempt (-0.06) so Value Head gets rich non-zero signal from Iteration 1
+    ///   and BOTH sides actively fight to capture big pieces, clear mines, and take the Flag!
+    pub fn adjudicated_value(&self, perspective_slot: u8) -> f32 {
+        match self.phase {
+            GamePhase::Player0Win => if perspective_slot == 0 { 1.0 } else { -1.0 },
+            GamePhase::Player1Win => if perspective_slot == 1 { 1.0 } else { -1.0 },
+            GamePhase::Playing => 0.0,
+            GamePhase::Draw => {
+                let my_side = if perspective_slot == 0 { self.player0_side } else { self.player1_side };
+                if my_side == Side::None {
+                    return -0.06;
+                }
+                let enemy_side = my_side.opposite();
+                let mat_diff = self.public_material_score(my_side) - self.public_material_score(enemy_side);
+                let my_dead_mines = self.dead_counts[Self::side_index(my_side)][RANK_LANDMINE as usize] as f32;
+                let en_dead_mines = self.dead_counts[Self::side_index(enemy_side)][RANK_LANDMINE as usize] as f32;
+                let mine_bonus = (en_dead_mines - my_dead_mines) * 40.0;
+                let soft = 0.65 * ((mat_diff + mine_bonus) / 220.0).tanh();
+                (soft - 0.06).clamp(-0.72, 0.65)
+            }
         }
     }
 

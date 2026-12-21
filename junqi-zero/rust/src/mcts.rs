@@ -201,10 +201,11 @@ impl MctsTree {
         self.backup_leaf_value(value.clamp(-1.0, 1.0), state.current_turn);
     }
 
-    /// Backpropagate exact terminal outcome directly for every edge's `actor_turn` (100% sign-safe!).
+    /// Backpropagate terminal/adjudicated outcome directly for every edge's `actor_turn` (100% sign-safe!).
+    /// Uses `adjudicated_value` so draws/cutoffs carry material & draw-contempt gradients instead of blind 0.0!
     fn backup_terminal(&mut self, terminal_state: &GameState) {
         for &(node_idx, edge_idx, actor_turn) in self.pending_path.iter().rev() {
-            let v = terminal_state.terminal_value(actor_turn);
+            let v = terminal_state.adjudicated_value(actor_turn);
             let node = &mut self.nodes[node_idx];
             node.total_visits += 1;
             node.visits[edge_idx] += 1;

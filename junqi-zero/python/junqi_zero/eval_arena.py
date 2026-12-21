@@ -46,6 +46,8 @@ def pit_models(
         a_is_p0.extend([True, False])
 
     active = list(range(len(engines)))
+    last_moves: list[list[int | None]] = [[None, None] for _ in range(len(engines))]
+    rng = np.random.default_rng(seed + 77)
     ply = 0
     t0 = time.perf_counter()
     while active:
@@ -68,8 +70,29 @@ def pit_models(
             for idx, (acts, probs, _) in zip(grp, pols):
                 if not acts:
                     continue
-                best = acts[int(np.argmax(probs))]
-                engines[idx].apply_action(best)
+                turn_slot = engines[idx].current_turn
+                p_arr = np.asarray(probs, dtype=np.float32)
+
+                # Break sterile 2-move A<->B oscillations in Arena evaluation
+                prev_act = last_moves[idx][turn_slot]
+                if prev_act is not None and len(acts) > 1:
+                    pf, pt = divmod(prev_act, _core.NODE_COUNT)
+                    if pf != pt:
+                        rev_act = pt * _core.NODE_COUNT + pf
+                        for ai, a_id in enumerate(acts):
+                            if a_id == rev_act:
+                                p_arr[ai] *= 0.1
+                                break
+
+                if ply < 12:
+                    scaled = np.power(np.maximum(p_arr, 1e-8), 1.0 / 0.35)
+                    scaled /= max(1e-8, float(scaled.sum()))
+                    chosen = acts[int(rng.choice(len(acts), p=scaled))]
+                else:
+                    chosen = acts[int(np.argmax(p_arr))]
+
+                last_moves[idx][turn_slot] = chosen
+                engines[idx].apply_action(chosen)
 
         active = [i for i in active if not engines[i].is_over]
         ply += 1
@@ -83,7 +106,10 @@ def pit_models(
     a_wins = 0
     b_wins = 0
     draws = 0
+    a_adj_sum = 0.0
     for i, eng in enumerate(engines):
+        a_slot = 0 if a_is_p0[i] else 1
+        a_adj_sum += float(eng.adjudicated_value(a_slot))
         if eng.phase == 1:
             if a_is_p0[i]:
                 a_wins += 1
@@ -106,6 +132,7 @@ def pit_models(
         "b_wins": float(b_wins),
         "draws": float(draws),
         "a_score": score,
+        "a_adj_val": a_adj_sum / total,
         "elo_diff": elo_diff,
     }
 
@@ -127,7 +154,7 @@ def main() -> None:
     print(
         f"[Arena] Candidate vs Baseline ({args.pairs * 2} paired games): "
         f"W={int(res['a_wins'])} L={int(res['b_wins'])} D={int(res['draws'])} | "
-        f"Score={res['a_score'] * 100:.1f}% | ELO={res['elo_diff']:+.1f}"
+        f"Score={res['a_score'] * 100:.1f}% | AdjVal={res['a_adj_val']:+.3f} | ELO={res['elo_diff']:+.1f}"
     )
 
 

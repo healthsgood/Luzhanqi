@@ -52,8 +52,9 @@ class TrainConfig:
     replay_capacity: int = 250_000
     batch_size: int = 256
     train_steps_per_iter: int = 64
-    lr: float = 1.5e-3
+    lr: float = 8e-4
     min_lr_ratio: float = 0.1
+    entropy_coef: float = 0.015
     weight_decay: float = 1e-4
     optimizer: str = "muon"  # "muon" (hybrid Muon+AdamW) | "adamw"
     arch: str = "transformer"
@@ -87,25 +88,29 @@ class ReplayBuffer:
 
     def sample_batch(
         self, batch_size: int, rng: np.random.Generator
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         n = len(self.buf)
         idxs = rng.integers(0, n, size=batch_size)
         sp = np.empty((batch_size, SPATIAL_CHANNELS, ROWS, COLS), dtype=np.float32)
         gl = np.empty((batch_size, GLOBAL_FEATURES), dtype=np.float32)
         pol = np.zeros((batch_size, ACTION_SPACE), dtype=np.float32)
+        legal_mask = np.zeros((batch_size, ACTION_SPACE), dtype=np.bool_)
         val = np.empty((batch_size,), dtype=np.float32)
 
         for i, idx in enumerate(idxs):
             s, g, acts, probs, v = self.buf[int(idx)]
+            a_i64 = acts.astype(np.int64)
             sp[i] = s
             gl[i] = g
-            pol[i, acts.astype(np.int64)] = probs
+            pol[i, a_i64] = probs
+            legal_mask[i, a_i64] = True
             val[i] = v
 
         return (
             torch.from_numpy(sp),
             torch.from_numpy(gl),
             torch.from_numpy(pol),
+            torch.from_numpy(legal_mask),
             torch.from_numpy(val),
         )
 
@@ -160,6 +165,9 @@ def play_selfplay_batch(
         [] for _ in range(cfg.parallel_games)
     ]
 
+    # Track each player's last move per game to dampen mindless A<->B oscillation during early self-play
+    last_moves: list[list[int | None]] = [[None, None] for _ in range(cfg.parallel_games)]
+
     active_indices = list(range(cfg.parallel_games))
     ply = 0
     total_moves = 0
@@ -191,16 +199,29 @@ def play_selfplay_batch(
             sym_acts = np.asarray([_core.GameEngine.sym_action(a, sym) for a in acts], dtype=np.int64)
             prob_arr = np.asarray(probs, dtype=np.float32)
 
-            histories[idx].append((eng.current_turn, sym, sp_arr, gl_arr, sym_acts, prob_arr))
+            turn_slot = eng.current_turn
+            histories[idx].append((turn_slot, sym, sp_arr, gl_arr, sym_acts, prob_arr))
 
-            # Sample action with temperature: explore broadly early (T=1.0), stay sharp yet non-oscillating late (T=0.35)
-            # (Using mild T=0.35 instead of hard argmax prevents untrained nets from looping into sterile 100%-draw cycles!)
-            temp = 1.0 if eng.total_steps < cfg.temp_drop_step else 0.35
-            scaled = np.power(np.maximum(prob_arr, 1e-8), 1.0 / temp)
+            # Sample action with temperature + anti-oscillation dampening on immediate reverse moves
+            temp = 1.0 if eng.total_steps < cfg.temp_drop_step else 0.4
+            sample_probs = prob_arr.copy()
+            prev_act = last_moves[idx][turn_slot]
+            if prev_act is not None and len(acts) > 1:
+                pf, pt = divmod(prev_act, _core.NODE_COUNT)
+                if pf != pt:
+                    rev_act = pt * _core.NODE_COUNT + pf
+                    for ai, a_id in enumerate(acts):
+                        if a_id == rev_act:
+                            sample_probs[ai] *= 0.12
+                            break
+
+            scaled = np.power(np.maximum(sample_probs, 1e-8), 1.0 / temp)
             p_sample = scaled / max(1e-8, float(scaled.sum()))
             chosen_i = int(rng.choice(len(acts), p=p_sample))
+            chosen_act = acts[chosen_i]
+            last_moves[idx][turn_slot] = chosen_act
 
-            eng.apply_action(acts[chosen_i])
+            eng.apply_action(chosen_act)
             total_moves += 1
             if not eng.is_over:
                 next_active.append(idx)
@@ -212,6 +233,7 @@ def play_selfplay_batch(
     p0_wins = 0
     p1_wins = 0
     draws = 0
+    abs_z_sum = 0.0
     for idx, eng in enumerate(engines):
         if eng.phase == 1:
             p0_wins += 1
@@ -220,8 +242,10 @@ def play_selfplay_batch(
         else:
             draws += 1
 
+        # Anti-Draw-Collapse: use exact +-1.0 on decisive games and soft material/mine adjudication on truncated draws!
         for turn_slot, _sym, sp_arr, gl_arr, sym_acts, prob_arr in histories[idx]:
-            z = float(eng.terminal_value(turn_slot))
+            z = float(eng.adjudicated_value(turn_slot))
+            abs_z_sum += abs(z)
             samples.append((sp_arr, gl_arr, sym_acts, prob_arr, z))
 
     stats = {
@@ -231,6 +255,7 @@ def play_selfplay_batch(
         "p0_wins": float(p0_wins),
         "p1_wins": float(p1_wins),
         "draws": float(draws),
+        "avg_abs_z": abs_z_sum / max(1, len(samples)),
     }
     return samples, stats
 
@@ -312,18 +337,26 @@ def train_loop(cfg: TrainConfig) -> Path:
 
         if len(replay) >= min(cfg.batch_size, 32):
             eff_bs = min(cfg.batch_size, len(replay))
-            for _ in range(cfg.train_steps_per_iter):
-                sp_b, gl_b, pol_t, val_t = replay.sample_batch(eff_bs, rng)
+            # Scale training steps gently while replay buffer is still small so Iter 1 never overfits 16 games!
+            eff_steps = min(cfg.train_steps_per_iter, max(4, len(replay) // max(1, eff_bs)))
+            for _ in range(eff_steps):
+                sp_b, gl_b, pol_t, legal_m, val_t = replay.sample_batch(eff_bs, rng)
                 sp_b = sp_b.to(device)
                 gl_b = gl_b.to(device)
                 pol_t = pol_t.to(device)
+                legal_m = legal_m.to(device)
                 val_t = val_t.to(device)
 
                 logits, pred_v = model(sp_b, gl_b)
-                log_probs = F.log_softmax(logits, dim=-1)
+                # KataGo/Lc0 Masked Legal Cross-Entropy: illegal moves NEVER crush legal move/capture logits!
+                masked_logits = logits.masked_fill(~legal_m, -1e9)
+                log_probs = F.log_softmax(masked_logits, dim=-1)
+                probs_pred = torch.exp(log_probs)
                 pol_loss = -(pol_t * log_probs).sum(dim=-1).mean()
+                # Mild entropy bonus prevents early policy collapse onto a single repeated move
+                entropy = -(probs_pred * log_probs.clamp(min=-20.0)).sum(dim=-1).mean()
                 val_loss = F.mse_loss(pred_v, val_t)
-                loss = pol_loss + val_loss
+                loss = pol_loss + val_loss - cfg.entropy_coef * entropy
 
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
@@ -343,9 +376,9 @@ def train_loop(cfg: TrainConfig) -> Path:
 
         print(
             f"[Iter {it:04d}/{total_target_iters:04d}] selfplay={sp_sec:.2f}s ({int(sp_stats['samples'])} pos, "
-            f"avg_len={sp_stats['avg_steps']:.1f}, W/L/D={int(sp_stats['p0_wins'])}/{int(sp_stats['p1_wins'])}/{int(sp_stats['draws'])}) | "
-            f"train={tr_sec:.2f}s | lr={cur_lr:.2e} | pol={avg_pl:.4f} val={avg_vl:.4f} | "
-            f"buf={len(replay)} | {games_per_h:.0f} games/h"
+            f"avg_len={sp_stats['avg_steps']:.1f}, W/L/D={int(sp_stats['p0_wins'])}/{int(sp_stats['p1_wins'])}/{int(sp_stats['draws'])}, "
+            f"|z|={sp_stats['avg_abs_z']:.2f}) | train={tr_sec:.2f}s | lr={cur_lr:.2e} | "
+            f"pol={avg_pl:.4f} val={avg_vl:.4f} | buf={len(replay)} | {games_per_h:.0f} games/h"
         )
 
         # Atomic checkpoint save (never corrupts latest.pt on Ctrl+C / power loss!)
@@ -377,7 +410,8 @@ def parse_args() -> TrainConfig:
     p.add_argument("--replay-capacity", type=int, default=250_000)
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--train-steps-per-iter", type=int, default=64)
-    p.add_argument("--lr", type=float, default=1.5e-3)
+    p.add_argument("--lr", type=float, default=8e-4)
+    p.add_argument("--entropy-coef", type=float, default=0.015)
     p.add_argument("--optimizer", default="muon", choices=["muon", "adamw"])
     p.add_argument("--arch", default="transformer", choices=["transformer", "hybrid", "resnet"])
     p.add_argument("--channels", type=int, default=128)

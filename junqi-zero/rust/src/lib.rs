@@ -35,13 +35,14 @@ pub struct PyRulesConfig {
 #[pymethods]
 impl PyRulesConfig {
     #[new]
-    #[pyo3(signature = (mine_is_smallest=true, flag_is_smallest=true, hq_allow_attack=false, draw_70_enabled=false, max_total_steps=400))]
+    #[pyo3(signature = (mine_is_smallest=true, flag_is_smallest=true, hq_allow_attack=false, draw_70_enabled=false, max_total_steps=400, max_no_capture_steps=0))]
     fn new(
         mine_is_smallest: bool,
         flag_is_smallest: bool,
         hq_allow_attack: bool,
         draw_70_enabled: bool,
         max_total_steps: u16,
+        max_no_capture_steps: u16,
     ) -> Self {
         Self {
             inner: RulesConfig {
@@ -50,6 +51,7 @@ impl PyRulesConfig {
                 hq_allow_attack,
                 draw_70_enabled,
                 max_total_steps,
+                max_no_capture_steps,
             },
         }
     }
@@ -115,6 +117,10 @@ impl PyGameEngine {
 
     fn terminal_value(&self, perspective_slot: u8) -> f32 {
         self.state.terminal_value(perspective_slot)
+    }
+
+    fn adjudicated_value(&self, perspective_slot: u8) -> f32 {
+        self.state.adjudicated_value(perspective_slot)
     }
 
     /// Encode canonical zero-cheating observation with symmetry `sym` (0..4).
@@ -326,6 +332,7 @@ mod tests {
             steps_since_capture: 0,
             last_to_node: None,
             dead_counts: [crate::engine::STANDARD_COUNTS; 2],
+            recent_hashes: Vec::new(),
         };
         // Mark all pieces dead except Red Engineer at (11,0)=55, Blue Flag at (11,1)=56, Blue Platoon at (0,0)=0
         st.dead_counts[0][RANK_ENGINEER as usize] -= 1;
@@ -375,6 +382,7 @@ mod tests {
             steps_since_capture: 0,
             last_to_node: None,
             dead_counts: [crate::engine::STANDARD_COUNTS; 2],
+            recent_hashes: Vec::new(),
         };
         st.dead_counts[0][4] -= 1; // Red Platoon (last movable!)
         st.dead_counts[0][RANK_FLAG as usize] -= 1;
@@ -408,5 +416,35 @@ mod tests {
         let s_idx = acts.iter().position(|&a| a == suicide_act).unwrap();
         let max_prob = probs.iter().cloned().fold(0.0f32, f32::max);
         assert!(probs[s_idx] < max_prob, "MCTS must avoid suiciding last movable piece!");
+    }
+
+    #[test]
+    fn adjudicated_value_breaks_draw_collapse_with_material_and_mine_signal() {
+        let mut st = GameState {
+            rules: RulesConfig::default(),
+            board: [None; NODE_COUNT],
+            occupied_mask: 0,
+            current_turn: 0,
+            player0_side: Side::Red,
+            player1_side: Side::Blue,
+            phase: GamePhase::Draw,
+            total_steps: 200,
+            steps_since_capture: 90,
+            last_to_node: None,
+            dead_counts: [[0; 12]; 2],
+            recent_hashes: Vec::new(),
+        };
+        // Even draw has slight draw contempt (-0.06) for both sides
+        assert!(st.adjudicated_value(0) < 0.0);
+        assert!(st.adjudicated_value(1) < 0.0);
+
+        // Blue loses Commander(11), Corps(10), and 2 Landmines -> Red strongly positive, Blue strongly negative!
+        st.dead_counts[1][11] = 1;
+        st.dead_counts[1][10] = 1;
+        st.dead_counts[1][RANK_LANDMINE as usize] = 2;
+        let v_red = st.adjudicated_value(0);
+        let v_blue = st.adjudicated_value(1);
+        assert!(v_red > 0.35 && v_red < 0.70, "Red advantage should be strong soft positive: {}", v_red);
+        assert!(v_blue < -0.45 && v_blue > -0.75, "Blue disadvantage should be strong soft negative: {}", v_blue);
     }
 }
