@@ -1,0 +1,412 @@
+mod engine;
+mod graph;
+mod mcts;
+
+use pyo3::prelude::*;
+use pyo3::types::PyBytes;
+use rand::SeedableRng;
+use rand_xoshiro::Xoshiro256PlusPlus;
+
+fn f32_slice_as_bytes(slice: &[f32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, slice.len() * 4) }
+}
+
+fn bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
+    let n = bytes.len() / 4;
+    let mut out = Vec::with_capacity(n);
+    for chunk in bytes.chunks_exact(4) {
+        out.push(f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    out
+}
+
+use crate::engine::{
+    GamePhase, GameState, RulesConfig, ACTION_SPACE, GLOBAL_FEATURES, SPATIAL_CHANNELS,
+};
+use crate::graph::{COLS, NODE_COUNT, ROWS};
+use crate::mcts::BatchedIsmcts;
+
+#[pyclass(name = "RulesConfig")]
+#[derive(Clone)]
+pub struct PyRulesConfig {
+    pub inner: RulesConfig,
+}
+
+#[pymethods]
+impl PyRulesConfig {
+    #[new]
+    #[pyo3(signature = (mine_is_smallest=true, flag_is_smallest=true, hq_allow_attack=false, draw_70_enabled=false, max_total_steps=400))]
+    fn new(
+        mine_is_smallest: bool,
+        flag_is_smallest: bool,
+        hq_allow_attack: bool,
+        draw_70_enabled: bool,
+        max_total_steps: u16,
+    ) -> Self {
+        Self {
+            inner: RulesConfig {
+                mine_is_smallest,
+                flag_is_smallest,
+                hq_allow_attack,
+                draw_70_enabled,
+                max_total_steps,
+            },
+        }
+    }
+
+    #[getter]
+    fn mine_is_smallest(&self) -> bool { self.inner.mine_is_smallest }
+    #[getter]
+    fn flag_is_smallest(&self) -> bool { self.inner.flag_is_smallest }
+    #[getter]
+    fn hq_allow_attack(&self) -> bool { self.inner.hq_allow_attack }
+    #[getter]
+    fn draw_70_enabled(&self) -> bool { self.inner.draw_70_enabled }
+    #[getter]
+    fn max_total_steps(&self) -> u16 { self.inner.max_total_steps }
+}
+
+#[pyclass(name = "GameEngine")]
+#[derive(Clone)]
+pub struct PyGameEngine {
+    pub state: GameState,
+}
+
+#[pymethods]
+impl PyGameEngine {
+    #[new]
+    #[pyo3(signature = (rules=None, seed=42))]
+    fn new(rules: Option<PyRulesConfig>, seed: u64) -> Self {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+        let r = rules.map(|x| x.inner).unwrap_or_default();
+        Self {
+            state: GameState::new_random(r, &mut rng),
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (seed, max_total_steps=400))]
+    fn new_sampled_rules(seed: u64, max_total_steps: u16) -> Self {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+        let r = RulesConfig::sample_for_training(&mut rng, max_total_steps);
+        Self {
+            state: GameState::new_random(r, &mut rng),
+        }
+    }
+
+    #[getter]
+    fn current_turn(&self) -> u8 { self.state.current_turn }
+    #[getter]
+    fn phase(&self) -> u8 { self.state.phase as u8 }
+    #[getter]
+    fn is_over(&self) -> bool { self.state.phase != GamePhase::Playing }
+    #[getter]
+    fn total_steps(&self) -> u16 { self.state.total_steps }
+    #[getter]
+    fn steps_since_capture(&self) -> u16 { self.state.steps_since_capture }
+
+    fn legal_actions(&self) -> Vec<u16> {
+        self.state.legal_actions()
+    }
+
+    fn apply_action(&mut self, action_id: u16) -> bool {
+        self.state.apply_action(action_id)
+    }
+
+    fn terminal_value(&self, perspective_slot: u8) -> f32 {
+        self.state.terminal_value(perspective_slot)
+    }
+
+    /// Encode canonical zero-cheating observation with symmetry `sym` (0..4).
+    /// Returns `(spatial_flat[2040], global_flat[32])`.
+    #[pyo3(signature = (sym=0))]
+    fn encode_observation(&self, sym: u8) -> (Vec<f32>, Vec<f32>) {
+        let mut sp = vec![0.0f32; SPATIAL_CHANNELS * NODE_COUNT];
+        let mut gl = vec![0.0f32; GLOBAL_FEATURES];
+        self.state.encode_observation(sym, &mut sp, &mut gl);
+        (sp, gl)
+    }
+
+    fn clone_engine(&self) -> Self {
+        self.clone()
+    }
+
+    #[staticmethod]
+    fn sym_action(action_id: u16, sym: u8) -> u16 {
+        GameState::sym_action(action_id, sym)
+    }
+}
+
+#[pyclass(name = "BatchedIsmcts")]
+pub struct PyBatchedIsmcts {
+    inner: BatchedIsmcts,
+    rng: Xoshiro256PlusPlus,
+}
+
+#[pymethods]
+impl PyBatchedIsmcts {
+    #[new]
+    #[pyo3(signature = (engines, determinizations=4, c_puct=1.5, seed=1234))]
+    fn new(
+        engines: Vec<PyRef<PyGameEngine>>,
+        determinizations: usize,
+        c_puct: f32,
+        seed: u64,
+    ) -> Self {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+        let states: Vec<GameState> = engines.iter().map(|e| e.state.clone()).collect();
+        let inner = BatchedIsmcts::new(&states, determinizations.max(1), c_puct, &mut rng);
+        Self { inner, rng }
+    }
+
+    fn select_batch(&mut self) -> (usize, Vec<f32>, Vec<f32>) {
+        self.inner.select_batch()
+    }
+
+    /// Zero-boxing raw f32 byte buffer version of `select_batch` (5-10x faster Python<->Rust transfer).
+    fn select_batch_bytes<'py>(&mut self, py: Python<'py>) -> (usize, Bound<'py, PyBytes>, Bound<'py, PyBytes>) {
+        let (n, sp, gl) = self.inner.select_batch();
+        (n, PyBytes::new(py, f32_slice_as_bytes(&sp)), PyBytes::new(py, f32_slice_as_bytes(&gl)))
+    }
+
+    #[pyo3(signature = (policy_logits_flat, values, add_dirichlet=false, dirichlet_eps=0.25))]
+    fn apply_eval_batch(
+        &mut self,
+        policy_logits_flat: Vec<f32>,
+        values: Vec<f32>,
+        add_dirichlet: bool,
+        dirichlet_eps: f32,
+    ) {
+        self.inner.apply_eval_batch(
+            &policy_logits_flat,
+            &values,
+            add_dirichlet,
+            dirichlet_eps,
+            &mut self.rng,
+        );
+    }
+
+    /// Zero-boxing raw f32 byte buffer version of `apply_eval_batch`.
+    #[pyo3(signature = (policy_logits_bytes, values_bytes, add_dirichlet=false, dirichlet_eps=0.25))]
+    fn apply_eval_batch_bytes(
+        &mut self,
+        policy_logits_bytes: &[u8],
+        values_bytes: &[u8],
+        add_dirichlet: bool,
+        dirichlet_eps: f32,
+    ) {
+        let logits = bytes_to_f32_vec(policy_logits_bytes);
+        let vals = bytes_to_f32_vec(values_bytes);
+        self.inner.apply_eval_batch(&logits, &vals, add_dirichlet, dirichlet_eps, &mut self.rng);
+    }
+
+    fn collect_policies(&self) -> Vec<(Vec<u16>, Vec<f32>, f32)> {
+        self.inner.collect_policies()
+    }
+}
+
+#[pymodule]
+fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("ROWS", ROWS)?;
+    m.add("COLS", COLS)?;
+    m.add("NODE_COUNT", NODE_COUNT)?;
+    m.add("ACTION_SPACE", ACTION_SPACE)?;
+    m.add("SPATIAL_CHANNELS", SPATIAL_CHANNELS)?;
+    m.add("GLOBAL_FEATURES", GLOBAL_FEATURES)?;
+    m.add_class::<PyRulesConfig>()?;
+    m.add_class::<PyGameEngine>()?;
+    m.add_class::<PyBatchedIsmcts>()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::Rng;
+    use crate::engine::{Piece, Side, RANK_ENGINEER, RANK_FLAG, RANK_LANDMINE};
+    use crate::graph::BoardGraph;
+
+    #[test]
+    fn random_setup_has_50_unrevealed_and_10_empty_camps() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
+        let st = GameState::new_random(RulesConfig::default(), &mut rng);
+        let g = BoardGraph::global();
+        let mut count = 0;
+        for i in 0..NODE_COUNT {
+            if let Some(p) = st.board[i] {
+                assert!(!p.is_revealed);
+                assert_ne!(g.node_types[i], crate::graph::NodeType::Camp);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 50);
+    }
+
+    #[test]
+    fn determinize_fair_preserves_revealed_and_exact_deck_totals() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(99);
+        let mut st = GameState::new_random(RulesConfig::default(), &mut rng);
+        // Flip 6 pieces
+        for n in [0u16, 1, 5, 10, 55, 59] {
+            let _ = st.apply_action(n * 60 + n);
+        }
+        let det = st.determinize_fair(&mut rng);
+        let mut counts = [[0u8; 12]; 2];
+        for i in 0..NODE_COUNT {
+            match (st.board[i], det.board[i]) {
+                (Some(a), Some(b)) => {
+                    assert_eq!(a.is_revealed, b.is_revealed);
+                    if a.is_revealed {
+                        assert_eq!(a, b);
+                    }
+                    counts[GameState::side_index(b.side)][b.rank as usize] += 1;
+                }
+                (None, None) => {}
+                _ => panic!("occupancy mismatch after determinization"),
+            }
+        }
+        for s in 0..2 {
+            for r in 0..12 {
+                assert_eq!(counts[s][r] + st.dead_counts[s][r], crate::engine::STANDARD_COUNTS[r]);
+            }
+        }
+    }
+
+    #[test]
+    fn observation_is_zero_cheating_across_hidden_permutations() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(777);
+        let mut st = GameState::new_random(RulesConfig::default(), &mut rng);
+        for n in [0u16, 5, 55, 59] {
+            let _ = st.apply_action(n * 60 + n);
+        }
+        let det = st.determinize_fair(&mut rng);
+        let mut sp1 = vec![0.0; SPATIAL_CHANNELS * NODE_COUNT];
+        let mut gl1 = vec![0.0; GLOBAL_FEATURES];
+        let mut sp2 = vec![0.0; SPATIAL_CHANNELS * NODE_COUNT];
+        let mut gl2 = vec![0.0; GLOBAL_FEATURES];
+        st.encode_observation(0, &mut sp1, &mut gl1);
+        det.encode_observation(0, &mut sp2, &mut gl2);
+        assert_eq!(sp1, sp2);
+        assert_eq!(gl1, gl2);
+    }
+
+    #[test]
+    fn full_random_game_completes_legally() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(2026);
+        let rules = RulesConfig {
+            draw_70_enabled: true,
+            max_total_steps: 400,
+            ..RulesConfig::default()
+        };
+        let mut st = GameState::new_random(rules, &mut rng);
+        let mut steps = 0;
+        while st.phase == GamePhase::Playing && steps < 450 {
+            let acts = st.legal_actions();
+            assert!(!acts.is_empty());
+            let pick = acts[rng.gen_range(0..acts.len())];
+            assert!(st.apply_action(pick));
+            steps += 1;
+        }
+        assert_ne!(st.phase, GamePhase::Playing);
+        let _ = (Piece { side: Side::Red, rank: RANK_ENGINEER, is_revealed: true }, RANK_FLAG, RANK_LANDMINE);
+    }
+
+    #[test]
+    fn mcts_flag_capture_has_positive_value_and_highest_visits() {
+        // Regression test for CRITICAL Bug #1: Flag capture MUST back up +1.0 (NOT -1.0!)
+        let mut st = GameState {
+            rules: RulesConfig::default(),
+            board: [None; NODE_COUNT],
+            occupied_mask: 0,
+            current_turn: 0,
+            player0_side: Side::Red,
+            player1_side: Side::Blue,
+            phase: GamePhase::Playing,
+            total_steps: 20,
+            steps_since_capture: 0,
+            last_to_node: None,
+            dead_counts: [crate::engine::STANDARD_COUNTS; 2],
+        };
+        // Mark all pieces dead except Red Engineer at (11,0)=55, Blue Flag at (11,1)=56, Blue Platoon at (0,0)=0
+        st.dead_counts[0][RANK_ENGINEER as usize] -= 1;
+        st.dead_counts[1][RANK_FLAG as usize] -= 1;
+        st.dead_counts[1][4] -= 1; // Blue Platoon alive so game is active
+
+        let eng_node = BoardGraph::to_index(11, 0);
+        let flag_node = BoardGraph::to_index(11, 1);
+        let blu_node = BoardGraph::to_index(0, 0);
+        st.board[eng_node] = Some(Piece { side: Side::Red, rank: RANK_ENGINEER, is_revealed: true });
+        st.board[flag_node] = Some(Piece { side: Side::Blue, rank: RANK_FLAG, is_revealed: true });
+        st.board[blu_node] = Some(Piece { side: Side::Blue, rank: 4, is_revealed: true });
+        st.occupied_mask = (1u64 << eng_node) | (1u64 << flag_node) | (1u64 << blu_node);
+
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(123);
+        let mut mcts = BatchedIsmcts::new(&[st], 1, 1.5, &mut rng);
+        let zero_logits = vec![0.0f32; ACTION_SPACE];
+        let zero_vals = vec![0.0f32; 1];
+
+        for _ in 0..25 {
+            let (n, _, _) = mcts.select_batch();
+            if n > 0 {
+                mcts.apply_eval_batch(&zero_logits[..n * ACTION_SPACE], &zero_vals[..n], false, 0.0, &mut rng);
+            }
+        }
+        let pols = mcts.collect_policies();
+        let (acts, probs, root_v) = &pols[0];
+        let flag_act = (eng_node * NODE_COUNT + flag_node) as u16;
+        let flag_idx = acts.iter().position(|&a| a == flag_act).expect("flag capture must be legal");
+        let max_prob = probs.iter().cloned().fold(0.0f32, f32::max);
+        assert_eq!(probs[flag_idx], max_prob, "MCTS must strongly prefer winning Flag capture!");
+        assert!(probs[flag_idx] > 0.5, "Flag capture prob should dominate: {}", probs[flag_idx]);
+        assert!(*root_v > 0.5, "Root mean value must be strongly positive: {}", root_v);
+    }
+
+    #[test]
+    fn mcts_avoids_suiciding_last_movable_piece() {
+        let mut st = GameState {
+            rules: RulesConfig::default(),
+            board: [None; NODE_COUNT],
+            occupied_mask: 0,
+            current_turn: 0,
+            player0_side: Side::Red,
+            player1_side: Side::Blue,
+            phase: GamePhase::Playing,
+            total_steps: 20,
+            steps_since_capture: 0,
+            last_to_node: None,
+            dead_counts: [crate::engine::STANDARD_COUNTS; 2],
+        };
+        st.dead_counts[0][4] -= 1; // Red Platoon (last movable!)
+        st.dead_counts[0][RANK_FLAG as usize] -= 1;
+        st.dead_counts[1][11] -= 1; // Blue Commander
+        st.dead_counts[1][RANK_FLAG as usize] -= 1;
+
+        let p_node = BoardGraph::to_index(5, 0);
+        let c_node = BoardGraph::to_index(5, 1);
+        let rf = BoardGraph::to_index(0, 1);
+        let bf = BoardGraph::to_index(11, 1);
+        st.board[p_node] = Some(Piece { side: Side::Red, rank: 4, is_revealed: true });
+        st.board[c_node] = Some(Piece { side: Side::Blue, rank: 11, is_revealed: true });
+        st.board[rf] = Some(Piece { side: Side::Red, rank: RANK_FLAG, is_revealed: true });
+        st.board[bf] = Some(Piece { side: Side::Blue, rank: RANK_FLAG, is_revealed: true });
+        st.occupied_mask = (1u64 << p_node) | (1u64 << c_node) | (1u64 << rf) | (1u64 << bf);
+
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(456);
+        let mut mcts = BatchedIsmcts::new(&[st], 1, 1.5, &mut rng);
+        let zero_logits = vec![0.0f32; ACTION_SPACE];
+        let zero_vals = vec![0.0f32; 1];
+
+        for _ in 0..30 {
+            let (n, _, _) = mcts.select_batch();
+            if n > 0 {
+                mcts.apply_eval_batch(&zero_logits[..n * ACTION_SPACE], &zero_vals[..n], false, 0.0, &mut rng);
+            }
+        }
+        let pols = mcts.collect_policies();
+        let (acts, probs, _) = &pols[0];
+        let suicide_act = (p_node * NODE_COUNT + c_node) as u16;
+        let s_idx = acts.iter().position(|&a| a == suicide_act).unwrap();
+        let max_prob = probs.iter().cloned().fold(0.0f32, f32::max);
+        assert!(probs[s_idx] < max_prob, "MCTS must avoid suiciding last movable piece!");
+    }
+}
