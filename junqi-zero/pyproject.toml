@@ -19,6 +19,9 @@ dev = [
     "pytest>=8.0",
     "maturin>=1.7",
 ]
+mlx = [
+    "mlx>=0.22; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
 
 [tool.maturin]
 manifest-path = "rust/Cargo.toml"

@@ -16,9 +16,9 @@ import json
 import math
 import os
 import time
-from collections import deque
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 import torch
@@ -65,16 +65,18 @@ class TrainConfig:
     num_blocks: int = 6
     num_heads: int = 8
     fp16_selfplay: bool = True
+    bf16_train: bool = True
     seed: int = 2026
     resume: str = ""
 
 
 class ReplayBuffer:
-    """Compact RAM replay buffer: stores binary spatial planes as uint8 (4x RAM savings, zero loss!)."""
+    """Compact O(1) ring-buffer replay store: binary spatial planes stored as uint8 (4x RAM savings, zero loss!)."""
 
     def __init__(self, capacity: int) -> None:
         self.capacity = capacity
-        self.buf: deque[SampleTuple] = deque(maxlen=capacity)
+        self.buf: list[SampleTuple] = []
+        self.write_pos: int = 0
 
     def add(
         self,
@@ -84,22 +86,25 @@ class ReplayBuffer:
         probs: np.ndarray,
         value: float,
     ) -> None:
-        self.buf.append(
-            (
-                spatial.astype(np.uint8, copy=False),
-                global_feats.astype(np.float16, copy=False),
-                actions.astype(np.uint16, copy=False),
-                probs.astype(np.float16, copy=False),
-                value,
-            )
+        item: SampleTuple = (
+            spatial.astype(np.uint8, copy=False),
+            global_feats.astype(np.float16, copy=False),
+            actions.astype(np.uint16, copy=False),
+            probs.astype(np.float16, copy=False),
+            value,
         )
+        if len(self.buf) < self.capacity:
+            self.buf.append(item)
+        else:
+            self.buf[self.write_pos] = item
+        self.write_pos = (self.write_pos + 1) % self.capacity
 
     def __len__(self) -> int:
         return len(self.buf)
 
-    def sample_batch(
+    def sample_batch_numpy(
         self, batch_size: int, rng: np.random.Generator
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         n = len(self.buf)
         idxs = rng.integers(0, n, size=batch_size)
         sp = np.empty((batch_size, SPATIAL_CHANNELS, ROWS, COLS), dtype=np.float32)
@@ -108,8 +113,9 @@ class ReplayBuffer:
         legal_mask = np.zeros((batch_size, ACTION_SPACE), dtype=np.bool_)
         val = np.empty((batch_size,), dtype=np.float32)
 
+        buf = self.buf
         for i, idx in enumerate(idxs):
-            s, g, acts, probs, v = self.buf[int(idx)]
+            s, g, acts, probs, v = buf[int(idx)]
             a_i64 = acts.astype(np.int64)
             sp[i] = s
             gl[i] = g
@@ -117,6 +123,12 @@ class ReplayBuffer:
             legal_mask[i, a_i64] = True
             val[i] = v
 
+        return sp, gl, pol, legal_mask, val
+
+    def sample_batch(
+        self, batch_size: int, rng: np.random.Generator
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        sp, gl, pol, legal_mask, val = self.sample_batch_numpy(batch_size, rng)
         return (
             torch.from_numpy(sp),
             torch.from_numpy(gl),
@@ -184,9 +196,10 @@ class RollingSelfPlayPool:
 
     def collect_games(
         self,
-        infer_model: JunqiZeroNet,
-        device: torch.device,
+        infer_model: JunqiZeroNet | None,
+        device: torch.device | None,
         target_games: int,
+        mcts_fn: Callable[[list[_core.GameEngine], int], list[tuple[list[int], list[float], float]]] | None = None,
     ) -> tuple[list[SampleTuple], dict[str, float]]:
         samples: list[SampleTuple] = []
         completed = 0
@@ -198,16 +211,21 @@ class RollingSelfPlayPool:
 
         while completed < target_games:
             self.wave_seq += 1
-            policies = run_batched_ismcts(
-                model=infer_model,
-                engines=self.engines,
-                device=device,
-                determinizations=self.cfg.determinizations,
-                sims_per_det=self.cfg.sims_per_det,
-                c_puct=self.cfg.c_puct,
-                add_dirichlet=True,
-                seed=self.cfg.seed * 1_000_000 + self.wave_seq,
-            )
+            wave_seed = self.cfg.seed * 1_000_000 + self.wave_seq
+            if mcts_fn is not None:
+                policies = mcts_fn(self.engines, wave_seed)
+            else:
+                assert infer_model is not None and device is not None
+                policies = run_batched_ismcts(
+                    model=infer_model,
+                    engines=self.engines,
+                    device=device,
+                    determinizations=self.cfg.determinizations,
+                    sims_per_det=self.cfg.sims_per_det,
+                    c_puct=self.cfg.c_puct,
+                    add_dirichlet=True,
+                    seed=wave_seed,
+                )
 
             for idx, (acts, probs, _root_v) in enumerate(policies):
                 eng = self.engines[idx]
@@ -300,6 +318,11 @@ def sync_inference_mirror(train_model: JunqiZeroNet, infer_model: JunqiZeroNet) 
 
 
 def train_loop(cfg: TrainConfig) -> Path:
+    if cfg.device == "mlx":
+        from .mlx_train import train_loop_mlx
+
+        return train_loop_mlx(cfg)
+
     run_path = Path(cfg.run_dir)
     run_path.mkdir(parents=True, exist_ok=True)
     device = pick_device(cfg.device)
@@ -442,7 +465,7 @@ def train_loop(cfg: TrainConfig) -> Path:
 def parse_args() -> TrainConfig:
     p = argparse.ArgumentParser(description="Train Rule-Conditioned Junqi-Zero on Apple Silicon / CUDA")
     p.add_argument("--run-dir", default="runs/default")
-    p.add_argument("--device", default="auto", choices=["auto", "mps", "cuda", "cpu"])
+    p.add_argument("--device", default="auto", choices=["auto", "mlx", "mps", "cuda", "cpu"])
     p.add_argument("--iterations", type=int, default=50)
     p.add_argument("--parallel-games", type=int, default=64)
     p.add_argument("--determinizations", type=int, default=2)
@@ -459,7 +482,8 @@ def parse_args() -> TrainConfig:
     p.add_argument("--num-blocks", type=int, default=6)
     p.add_argument("--num-heads", type=int, default=8)
     p.add_argument("--no-fp16-selfplay", dest="fp16_selfplay", action="store_false")
-    p.set_defaults(fp16_selfplay=True)
+    p.add_argument("--no-bf16-train", dest="bf16_train", action="store_false")
+    p.set_defaults(fp16_selfplay=True, bf16_train=True)
     p.add_argument("--seed", type=int, default=2026)
     p.add_argument("--resume", default="")
     ns = p.parse_args()
