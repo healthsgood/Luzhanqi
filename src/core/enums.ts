@@ -53,7 +53,8 @@ export enum CaptureSpecialRule {
 export enum AIDifficulty {
   Beginner = 0,
   Intermediate = 1,
-  Master = 2
+  Master = 2,
+  Grandmaster = 3
 }
 
 export enum GamePhase {

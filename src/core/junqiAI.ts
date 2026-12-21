@@ -50,6 +50,34 @@ export class JunqiAI {
     let bestScore = -Infinity;
     let bestCandidates: MoveAction[] = [];
 
+    if (difficulty === AIDifficulty.Grandmaster) {
+      // Score all legal moves quickly first, then run 3-ply lookahead on the top candidates
+      const scored: Array<{ action: MoveAction; score: number }> = [];
+      for (const action of legal) {
+        let score = this.evaluateAction(engine, action, difficulty, mySide, enemySide, revealedInfo);
+        if (action.type === ActionType.Move && score > -500) {
+          score += this.evaluateCounterReply(engine, action, mySide, enemySide);
+        }
+        scored.push({ action, score });
+      }
+      scored.sort((a, b) => b.score - a.score);
+
+      const topK = scored.slice(0, Math.min(10, scored.length));
+      for (const item of topK) {
+        let finalScore = item.score;
+        if (item.action.type === ActionType.Move && finalScore > -5000) {
+          finalScore += this.evaluateGrandmasterBonus(engine, item.action, mySide, enemySide);
+        }
+        if (finalScore > bestScore + 0.05) {
+          bestScore = finalScore;
+          bestCandidates = [item.action];
+        } else if (Math.abs(finalScore - bestScore) <= 0.05) {
+          bestCandidates.push(item.action);
+        }
+      }
+      return bestCandidates[Math.floor(Math.random() * bestCandidates.length)];
+    }
+
     for (const action of legal) {
       let score = this.evaluateAction(engine, action, difficulty, mySide, enemySide, revealedInfo);
 
@@ -129,7 +157,14 @@ export class JunqiAI {
         if (r === 1 || r === 2 || r === 9 || r === 10) score += 2.5;
       }
 
-      const jitter = difficulty === AIDifficulty.Master ? 1.5 : difficulty === AIDifficulty.Intermediate ? 4.0 : 8.0;
+      const jitter =
+        difficulty === AIDifficulty.Grandmaster
+          ? 0.6
+          : difficulty === AIDifficulty.Master
+          ? 1.5
+          : difficulty === AIDifficulty.Intermediate
+          ? 4.0
+          : 8.0;
       return score + Math.random() * jitter;
     }
 
@@ -217,17 +252,17 @@ export class JunqiAI {
       }
 
       // Mildly encourage Engineers to approach revealed enemy mines
-      if (difficulty === AIDifficulty.Master && attacker.rank === PieceRank.Engineer && enemyMines > 0) {
+      if (difficulty >= AIDifficulty.Master && attacker.rank === PieceRank.Engineer && enemyMines > 0) {
         const closestMine = this.findClosestRevealedMine(engine, enemySide, action.toNode);
         if (closestMine >= 0) {
           const dBefore = this.manhattanDist(action.fromNode, closestMine);
           const dAfter = this.manhattanDist(action.toNode, closestMine);
-          if (dAfter < dBefore) score += (dBefore - dAfter) * 14;
+          if (dAfter < dBefore) score += (dBefore - dAfter) * (difficulty === AIDifficulty.Grandmaster ? 20 : 14);
         }
       }
 
       // Don't park a non-engineer on railway junctions needlessly if threatened
-      if (difficulty === AIDifficulty.Master && !isSafeCamp) {
+      if (difficulty >= AIDifficulty.Master && !isSafeCamp) {
         const postThreat = this.worstThreatAgainst(engine, action.toNode, attacker.rank, mySide, intel.revealedEnemies);
         if (postThreat > 0) {
           score -= postThreat * 0.85;
@@ -284,6 +319,115 @@ export class JunqiAI {
     }
 
     return -worstLoss;
+  }
+
+  /**
+   * Grandmaster 3-ply tactical bonus:
+   * - Evaluates mobility/open-lane control after the move
+   * - Checks if we create direct winning pressure on enemy Commander / last Engineer / Flag
+   * - Verifies recaptures after the opponent's best reply (distinguishes real blunders from defended trades!)
+   */
+  private evaluateGrandmasterBonus(
+    engine: JunqiGameEngine,
+    action: MoveAction,
+    mySide: Side,
+    enemySide: Side
+  ): number {
+    const sim = new JunqiGameEngine(engine.rules, engine.graph);
+    sim.importSnapshot(engine.exportSnapshot());
+    const evt = sim.tryExecuteAction(action);
+    if (!evt) return 0;
+    if (evt.resultingPhase !== 0) {
+      return evt.actor === engine.currentTurn ? 100000 : -100000;
+    }
+
+    let bonus = 0;
+    const movedPiece = sim.getPieceAt(action.toNode);
+    const enemyMines = sim.countRemainingMines(enemySide);
+    const enemyEngs = this.countAliveEngineers(sim, enemySide);
+
+    // 1. Mobility & open-lane control
+    if (movedPiece && movedPiece.isAlive && movedPiece.isRevealed && isMovableRank(movedPiece.rank)) {
+      const reach = sim.graph.getReachableNodes(
+        action.toNode,
+        movedPiece.rank === PieceRank.Engineer,
+        (idx) => {
+          const occ = sim.getPieceAt(idx);
+          return occ !== null && occ.isAlive;
+        },
+        () => true
+      );
+      bonus += Math.min(10, reach.length) * 1.4;
+
+      // Threatening high-value revealed enemy pieces creates strong tempo!
+      for (const target of reach) {
+        const e = sim.getPieceAt(target);
+        if (!e || !e.isAlive || !e.isRevealed || e.side !== enemySide) continue;
+        if (e.rank === PieceRank.Flag && enemyMines === 0) bonus += 120;
+        else if (e.rank === PieceRank.Commander && (movedPiece.rank === PieceRank.Bomb)) bonus += 32;
+        else if (e.rank === PieceRank.Engineer && enemyEngs <= 1 && enemyMines > 0 && movedPiece.rank > e.rank) {
+          bonus += 28;
+        } else if (e.rank === PieceRank.Landmine && movedPiece.rank === PieceRank.Engineer) {
+          bonus += 34;
+        }
+      }
+    }
+
+    // 2. 3-ply recapture verification on opponent's strongest immediate capture
+    const enemyLegal = sim.getLegalActionsForCurrentTurn();
+    const myMines = sim.countRemainingMines(mySide);
+    const myEngs = this.countAliveEngineers(sim, mySide);
+    let bestEnemyReply: MoveAction | null = null;
+    let worstEnemyGain = 0;
+
+    for (const reply of enemyLegal) {
+      if (reply.type !== ActionType.Move) continue;
+      const eAtt = sim.getPieceAt(reply.fromNode);
+      const myDef = sim.getPieceAt(reply.toNode);
+      if (!eAtt || !myDef || !eAtt.isRevealed || !myDef.isRevealed) continue;
+      if (eAtt.side !== enemySide || myDef.side !== mySide) continue;
+
+      const canMine = sim.canPieceCaptureSpecial(eAtt, sim.rules.mineCaptureRule);
+      const canFlag = sim.canPieceCaptureSpecial(eAtt, sim.rules.flagCaptureRule);
+      const outcome = resolveCombat(eAtt, myDef, canMine, canFlag, myMines);
+      if (outcome === CombatOutcome.AttackerWins) {
+        const gain = this.effectiveValue(myDef.rank, myMines, myEngs);
+        if (gain > worstEnemyGain) {
+          worstEnemyGain = gain;
+          bestEnemyReply = reply;
+        }
+      }
+    }
+
+    if (bestEnemyReply) {
+      const sim2 = new JunqiGameEngine(sim.rules, sim.graph);
+      sim2.importSnapshot(sim.exportSnapshot());
+      if (sim2.tryExecuteAction(bestEnemyReply)) {
+        const myRecaptures = sim2.getLegalActionsForCurrentTurn();
+        let bestRecapture = 0;
+        for (const rc of myRecaptures) {
+          if (rc.type !== ActionType.Move || rc.toNode !== bestEnemyReply.toNode) continue;
+          const rAtt = sim2.getPieceAt(rc.fromNode);
+          const rDef = sim2.getPieceAt(rc.toNode);
+          if (!rAtt || !rDef || !rAtt.isRevealed || !rDef.isRevealed) continue;
+          const out = resolveCombat(
+            rAtt,
+            rDef,
+            sim2.canPieceCaptureSpecial(rAtt, sim2.rules.mineCaptureRule),
+            sim2.canPieceCaptureSpecial(rAtt, sim2.rules.flagCaptureRule),
+            sim2.countRemainingMines(enemySide)
+          );
+          if (out === CombatOutcome.AttackerWins) {
+            const val = this.effectiveValue(rDef.rank, enemyMines, myEngs) * 0.8;
+            if (val > bestRecapture) bestRecapture = val;
+          }
+        }
+        // Defended piece recapture reduces perceived danger
+        bonus += bestRecapture * 0.55;
+      }
+    }
+
+    return bonus;
   }
 
   private effectiveValue(rank: PieceRank, enemyMines: number, myEngineers: number): number {

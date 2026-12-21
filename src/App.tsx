@@ -93,7 +93,8 @@ export default function App() {
   const diffOptions: Array<{ id: AIDifficulty; label: string }> = [
     { id: AIDifficulty.Beginner, label: '入门' },
     { id: AIDifficulty.Intermediate, label: '进阶' },
-    { id: AIDifficulty.Master, label: '大师' }
+    { id: AIDifficulty.Master, label: '大师' },
+    { id: AIDifficulty.Grandmaster, label: '宗师' }
   ];
 
   const hasStartedMatch = () => game().stats.totalSteps > 0 && game().phase === GamePhase.Playing;
