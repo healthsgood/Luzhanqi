@@ -13,6 +13,15 @@ import {
 } from '../enums';
 import { JunqiAI } from '../junqiAI';
 import { JunqiGameEngine } from '../junqiEngine';
+import {
+  determinizeEngineFair,
+  encodeNeuralObservation,
+  NEURAL_ACTION_SPACE,
+  NEURAL_GLOBAL_FEATURES,
+  NEURAL_NODES,
+  NEURAL_SPATIAL_CHANNELS
+} from '../neuralEncoder';
+import { NeuralIsmcts } from '../neuralIsmcts';
 import { flipAction, GameRulesConfig, Piece } from '../types';
 
 function makePiece(
@@ -420,5 +429,97 @@ describe('JunqiAI Deep Audit & Verification', () => {
     // High-skill AI must decisively outperform Low-skill sparring AI
     expect(highWins).toBeGreaterThan(lowWins);
     void draws;
+  });
+
+  it('NeuralEncoder_EncodesAll4RuleTogglesAndIsBitwiseZeroCheating', () => {
+    const engine = new JunqiGameEngine({
+      mineCaptureRule: CaptureSpecialRule.SmallestMovable,
+      flagCaptureRule: CaptureSpecialRule.EngineerOnly,
+      hqAttackRule: HeadquartersAttackRule.AllowAttack,
+      drawRule: DrawRule.NoCapture70Steps
+    });
+    engine.startNewRandomGame(8888);
+    for (const n of [0, 1, 5, 10, 55, 59]) {
+      engine.tryExecuteAction(flipAction(n));
+    }
+
+    const spA = new Float32Array(NEURAL_SPATIAL_CHANNELS * NEURAL_NODES);
+    const glA = new Float32Array(NEURAL_GLOBAL_FEATURES);
+    encodeNeuralObservation(engine, 59, spA, glA);
+
+    // Exact rule toggles match junqi-zero/rust/src/engine.rs
+    expect(glA[0]).toBe(1); // colors assigned
+    expect(glA[1]).toBe(1); // mine_is_smallest
+    expect(glA[2]).toBe(0); // flag_is_smallest (EngineerOnly)
+    expect(glA[3]).toBe(1); // hq_allow_attack
+    expect(glA[4]).toBe(1); // draw_70_enabled
+    expect(spA[33 * NEURAL_NODES + 59]).toBe(1); // lastToNode channel
+
+    // Determinizing hidden squares must leave observation 100% bitwise identical!
+    const det = determinizeEngineFair(engine, makeRng(1234));
+    const spB = new Float32Array(NEURAL_SPATIAL_CHANNELS * NEURAL_NODES);
+    const glB = new Float32Array(NEURAL_GLOBAL_FEATURES);
+    encodeNeuralObservation(det, 59, spB, glB);
+
+    expect(Array.from(spA)).toEqual(Array.from(spB));
+    expect(Array.from(glA)).toEqual(Array.from(glB));
+  });
+
+  it('NeuralIsmcts_CapturesExposedFlagAndObeysVariableRules', async () => {
+    const engNode = BoardGraph.toIndex(11, 0);
+    const flagNode = BoardGraph.toIndex(11, 1);
+
+    const engine = new JunqiGameEngine({
+      mineCaptureRule: CaptureSpecialRule.SmallestMovable,
+      flagCaptureRule: CaptureSpecialRule.SmallestMovable
+    });
+    engine.loadCustomBoard(
+      [
+        makePiece(1, Side.Blue, PieceRank.Platoon, engNode, true),
+        makePiece(2, Side.Red, PieceRank.Flag, flagNode, true),
+        makePiece(3, Side.Red, PieceRank.Commander, BoardGraph.toIndex(0, 0), true)
+      ],
+      PlayerSlot.Player1,
+      Side.Red
+    );
+
+    const zeroEvaluator = async (batchSize: number) => ({
+      policyLogits: new Float32Array(batchSize * NEURAL_ACTION_SPACE),
+      values: new Float32Array(batchSize)
+    });
+
+    const mcts = new NeuralIsmcts();
+    const res = await mcts.chooseActionWithEval(engine, zeroEvaluator, {
+      determinizations: 2,
+      simsPerDet: 20,
+      rng: makeRng(42)
+    });
+    expect(res.action).not.toBeNull();
+    expect(res.action!.fromNode).toBe(engNode);
+    expect(res.action!.toNode).toBe(flagNode);
+    expect(res.predictedEval).toBeGreaterThan(0.5);
+
+    // Switch rule to EngineerOnly -> Platoon is NO LONGER allowed to capture Flag!
+    const engOnlyEngine = new JunqiGameEngine({
+      mineCaptureRule: CaptureSpecialRule.EngineerOnly,
+      flagCaptureRule: CaptureSpecialRule.EngineerOnly
+    });
+    engOnlyEngine.loadCustomBoard(
+      [
+        makePiece(1, Side.Blue, PieceRank.Platoon, engNode, true),
+        makePiece(2, Side.Red, PieceRank.Flag, flagNode, true),
+        makePiece(3, Side.Red, PieceRank.Commander, BoardGraph.toIndex(0, 0), true)
+      ],
+      PlayerSlot.Player1,
+      Side.Red
+    );
+    const res2 = await mcts.chooseActionWithEval(engOnlyEngine, zeroEvaluator, {
+      determinizations: 2,
+      simsPerDet: 12,
+      rng: makeRng(42)
+    });
+    expect(res2.action).not.toBeNull();
+    expect(res2.action!.toNode).not.toBe(flagNode);
+    expect(engOnlyEngine.canExecuteAction(res2.action!)).toBe(true);
   });
 });

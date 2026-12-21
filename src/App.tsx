@@ -56,6 +56,9 @@ export default function App() {
     canUndo: false,
     aiLevel: getAIBrainLevel(initialBrain),
     aiGamesPlayed: initialBrain.gamesPlayed,
+    aiModelName: null,
+    aiBackend: null,
+    aiModelError: null,
     stats: createEmptyStats(),
     remainingRedMines: 3,
     remainingBlueMines: 3,
@@ -72,6 +75,7 @@ export default function App() {
   const [isWideLayout, setIsWideLayout] = createSignal(checkWideLayout());
 
   let controller: JunqiSceneController | null = null;
+  let modelFileInput: HTMLInputElement | undefined;
 
   const updateLayout = () => {
     setIsWideLayout(checkWideLayout());
@@ -286,6 +290,57 @@ export default function App() {
                   </button>
                 </div>
               </div>
+
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+                <span style="color:#f2dfbc;font-weight:700;">神经网络</span>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <input
+                    ref={modelFileInput}
+                    type="file"
+                    accept=".onnx"
+                    style="display:none;"
+                    onChange={(e) => {
+                      const file = e.currentTarget.files?.[0];
+                      if (file) controller?.loadLocalOnnxModel(file);
+                      e.currentTarget.value = '';
+                    }}
+                  />
+                  <Show
+                    when={game().aiModelName}
+                    fallback={
+                      <button
+                        type="button"
+                        class="junqi-btn junqi-btn-chip"
+                        onClick={() => modelFileInput?.click()}
+                      >
+                        加载 .onnx
+                      </button>
+                    }
+                  >
+                    {(name) => (
+                      <>
+                        <span style="color:#a5d6a7;font-size:12px;font-weight:700;max-width:155px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                          {name()} ({game().aiBackend})
+                        </span>
+                        <button
+                          type="button"
+                          class="junqi-btn junqi-btn-chip"
+                          onClick={() => controller?.unloadOnnxModel()}
+                        >
+                          卸载
+                        </button>
+                      </>
+                    )}
+                  </Show>
+                </div>
+              </div>
+              <Show when={game().aiModelError}>
+                {(err) => (
+                  <div style="font-size:12px;color:#ff8a80;text-align:right;margin-top:-6px;">
+                    {err()}
+                  </div>
+                )}
+              </Show>
 
               <div style="display:flex;justify-content:space-between;align-items:center;">
                 <span style="color:#f2dfbc;font-weight:700;">和棋规则</span>

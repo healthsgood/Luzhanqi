@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import time
 
 import numpy as np
 import torch
@@ -46,6 +47,7 @@ def pit_models(
 
     active = list(range(len(engines)))
     ply = 0
+    t0 = time.perf_counter()
     while active:
         group_a = [i for i in active if (engines[i].current_turn == 0) == a_is_p0[i]]
         group_b = [i for i in active if (engines[i].current_turn == 0) != a_is_p0[i]]
@@ -71,6 +73,12 @@ def pit_models(
 
         active = [i for i in active if not engines[i].is_over]
         ply += 1
+        if ply % 20 == 0 or not active:
+            done_cnt = len(engines) - len(active)
+            print(
+                f"[Arena] ply={ply:03d} | finished={done_cnt}/{len(engines)} | elapsed={time.perf_counter() - t0:.1f}s",
+                flush=True,
+            )
 
     a_wins = 0
     b_wins = 0

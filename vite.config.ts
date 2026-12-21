@@ -48,6 +48,12 @@ export default defineConfig({
       }
     })
   ],
+  optimizeDeps: {
+    exclude: ['onnxruntime-web', 'onnxruntime-web/webgpu']
+  },
+  worker: {
+    format: 'es'
+  },
   build: {
     target: 'esnext'
   },

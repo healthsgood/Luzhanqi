@@ -8,9 +8,11 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "vitest run",
+    "test:arena": "vitest run src/core/__tests__/transformerVsHeuristic.test.ts --reporter=verbose",
     "test:watch": "vitest"
   },
   "dependencies": {
+    "onnxruntime-web": "^1.31.1",
     "solid-js": "^1.9.5",
     "three": "^0.175.0"
   },

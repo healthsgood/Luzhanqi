@@ -88,6 +88,9 @@ export interface SceneGameState {
   canUndo: boolean;
   aiLevel: number;
   aiGamesPlayed: number;
+  aiModelName: string | null;
+  aiBackend: string | null;
+  aiModelError: string | null;
   stats: MatchStats;
   remainingRedMines: number;
   remainingBlueMines: number;
@@ -156,6 +159,9 @@ export class JunqiSceneController {
   private readonly fx: SpecialEffectsManager;
   private readonly cameraRig: FixedCameraRig;
   private aiBrain: AIBrainState = loadAIBrain();
+  private aiModelName: string | null = null;
+  private aiBackend: string | null = null;
+  private aiModelError: string | null = null;
   private readonly recentAiMoves: string[] = [];
   private lastFocusNode: number | null = null;
   private matchPlayerFlips = 0;
@@ -569,6 +575,33 @@ export class JunqiSceneController {
     this.emitState();
   }
 
+  async loadLocalOnnxModel(file: File): Promise<void> {
+    if (!this.aiWorker) {
+      this.aiModelError = '当前环境不支持 Web Worker';
+      this.emitState();
+      return;
+    }
+    try {
+      this.aiModelError = null;
+      const buffer = await file.arrayBuffer();
+      const req: AIWorkerRequest = {
+        type: 'load_model',
+        modelName: file.name,
+        buffer
+      };
+      this.aiWorker.postMessage(req, [buffer]);
+    } catch {
+      this.aiModelError = '读取本地模型文件失败';
+      this.emitState();
+    }
+  }
+
+  unloadOnnxModel(): void {
+    if (!this.aiWorker) return;
+    const req: AIWorkerRequest = { type: 'unload_model' };
+    this.aiWorker.postMessage(req);
+  }
+
   updateRules(partial: Partial<GameRulesConfig>): void {
     Object.assign(this.engine.rules, partial);
     saveRules(this.engine.rules);
@@ -680,9 +713,16 @@ export class JunqiSceneController {
       const worker = new Worker(new URL('../workers/ai.worker.ts', import.meta.url), { type: 'module' });
       worker.onmessage = (e: MessageEvent<AIWorkerResponse>) => {
         if (this.disposed) return;
-        const { requestId, action, predictedEval } = e.data;
-        if (requestId === this.pendingAiReqId) {
-          this.handleAIResult(action, predictedEval);
+        const msg = e.data;
+        if (msg.type === 'model_status') {
+          this.aiModelName = msg.loaded ? msg.modelName : null;
+          this.aiBackend = msg.loaded ? msg.backend : null;
+          this.aiModelError = msg.error;
+          this.emitState();
+          return;
+        }
+        if (msg.requestId === this.pendingAiReqId) {
+          this.handleAIResult(msg.action, msg.predictedEval);
         }
       };
       worker.onerror = () => {
@@ -693,6 +733,9 @@ export class JunqiSceneController {
         }
       };
       this.aiWorker = worker;
+      // Quietly check if a trained model was placed in public/models/junqi_zero.onnx
+      const initReq: AIWorkerRequest = { type: 'init_default_model' };
+      worker.postMessage(initReq);
     } catch {
       this.aiWorker = null;
     }
@@ -747,6 +790,7 @@ export class JunqiSceneController {
       const reqId = ++this.workerRequestSeq;
       this.pendingAiReqId = reqId;
       const req: AIWorkerRequest = {
+        type: 'decide',
         requestId: reqId,
         snapshot: this.engine.exportSnapshot(),
         rules: { ...this.engine.rules },
@@ -1623,6 +1667,9 @@ export class JunqiSceneController {
       canUndo: this.engine.rules.allowUndo && this.engine.undoHistoryCount > 0 && !this.isAiThinking,
       aiLevel: getAIBrainLevel(this.aiBrain),
       aiGamesPlayed: this.aiBrain.gamesPlayed,
+      aiModelName: this.aiModelName,
+      aiBackend: this.aiBackend,
+      aiModelError: this.aiModelError,
       stats: { ...this.engine.stats },
       remainingRedMines: this.engine.countRemainingMines(Side.Red),
       remainingBlueMines: this.engine.countRemainingMines(Side.Blue),

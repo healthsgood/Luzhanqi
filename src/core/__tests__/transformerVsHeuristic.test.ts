@@ -1,0 +1,160 @@
+import fs from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import {
+  ArenaMatchSummary,
+  HeuristicTierId,
+  runTransformerVsHeuristicMatch
+} from '../arenaRunner';
+import { toFloat16Array, toFloat32Array } from '../float16';
+import {
+  NEURAL_ACTION_SPACE,
+  NEURAL_COLS,
+  NEURAL_GLOBAL_FEATURES,
+  NEURAL_ROWS,
+  NEURAL_SPATIAL_CHANNELS
+} from '../neuralEncoder';
+import { NeuralEvaluator } from '../neuralIsmcts';
+
+const ALL_TIERS: HeuristicTierId[] = ['beginner', 'intermediate', 'peak'];
+
+async function createNodeOnnxEvaluator(modelPath: string): Promise<{
+  evaluator: NeuralEvaluator;
+  isFp16: boolean;
+  dispose: () => Promise<void>;
+}> {
+  const ort = await import('onnxruntime-web');
+  const buf = fs.readFileSync(modelPath);
+  const session = await ort.InferenceSession.create(buf, {
+    executionProviders: ['wasm'],
+    graphOptimizationLevel: 'all'
+  });
+
+  let useFp16 = false;
+  const runOnce = async (batchSize: number, sp: Float32Array, gl: Float32Array) => {
+    const spTensor = useFp16
+      ? new ort.Tensor('float16', toFloat16Array(sp), [batchSize, NEURAL_SPATIAL_CHANNELS, NEURAL_ROWS, NEURAL_COLS])
+      : new ort.Tensor('float32', sp, [batchSize, NEURAL_SPATIAL_CHANNELS, NEURAL_ROWS, NEURAL_COLS]);
+    const glTensor = useFp16
+      ? new ort.Tensor('float16', toFloat16Array(gl), [batchSize, NEURAL_GLOBAL_FEATURES])
+      : new ort.Tensor('float32', gl, [batchSize, NEURAL_GLOBAL_FEATURES]);
+    const out = await session.run({ spatial: spTensor, global_feats: glTensor });
+    const rawPol = out.policy_logits ?? Object.values(out)[0];
+    const rawVal = out.value ?? Object.values(out)[1];
+    return {
+      policyLogits: toFloat32Array(rawPol.data),
+      values: toFloat32Array(rawVal.data)
+    };
+  };
+
+  // Auto-detect FP32 vs FP16 model input dtype
+  try {
+    await runOnce(
+      1,
+      new Float32Array(NEURAL_SPATIAL_CHANNELS * NEURAL_ROWS * NEURAL_COLS),
+      new Float32Array(NEURAL_GLOBAL_FEATURES)
+    );
+  } catch {
+    useFp16 = true;
+    await runOnce(
+      1,
+      new Float32Array(NEURAL_SPATIAL_CHANNELS * NEURAL_ROWS * NEURAL_COLS),
+      new Float32Array(NEURAL_GLOBAL_FEATURES)
+    );
+  }
+
+  return {
+    evaluator: runOnce,
+    isFp16: useFp16,
+    dispose: async () => {
+      await session.release();
+    }
+  };
+}
+
+function formatScorecard(modelPath: string, results: ArenaMatchSummary[]): string {
+  const lines = [
+    '',
+    `================ Transformer vs 传统算法 对战成绩单 ================`,
+    `模型: ${modelPath}`,
+    `| 对手档位                 | 总局数 | Transformer胜 | 传统算法胜 | 和棋 | 得分率  | 估算 ELO 差 | 平均步数 | 耗时    |`,
+    `| :----------------------- | -----: | ------------: | ---------: | ---: | ------: | ----------: | -------: | ------: |`
+  ];
+  for (const r of results) {
+    const elo = `${r.eloDiff >= 0 ? '+' : ''}${r.eloDiff.toFixed(1)}`;
+    lines.push(
+      `| ${r.tierLabel.padEnd(24)} | ${String(r.games).padStart(6)} | ${String(r.transformerWins).padStart(13)} | ${String(r.heuristicWins).padStart(10)} | ${String(r.draws).padStart(4)} | ${r.transformerScorePct.toFixed(1).padStart(6)}% | ${elo.padStart(11)} | ${r.avgPlies.toFixed(1).padStart(8)} | ${r.elapsedSec.toFixed(1).padStart(6)}s |`
+    );
+  }
+  lines.push(`====================================================================`, '');
+  return lines.join('\n');
+}
+
+describe('Transformer vs Heuristic 3-Tier Arena', () => {
+  it('ArenaRunner_SmokeTestAcross3TiersWithMockEvaluator', async () => {
+    const mockEval: NeuralEvaluator = async (batchSize) => ({
+      policyLogits: new Float32Array(batchSize * NEURAL_ACTION_SPACE),
+      values: new Float32Array(batchSize)
+    });
+
+    for (const tier of ALL_TIERS) {
+      const summary = await runTransformerVsHeuristicMatch(mockEval, tier, {
+        games: 2,
+        determinizations: 1,
+        simsPerDet: 2,
+        maxPlies: 120
+      });
+      expect(summary.games).toBe(2);
+      expect(summary.transformerWins + summary.heuristicWins + summary.draws).toBe(2);
+    }
+  });
+
+  const onnxModelPath = process.env.ONNX_MODEL;
+  const runIfModel = onnxModelPath ? it : it.skip;
+
+  runIfModel(
+    'ONNX_Transformer_Plays100GamesAgainstBeginnerIntermediatePeak',
+    async () => {
+      expect(onnxModelPath && fs.existsSync(onnxModelPath), `ONNX model not found: ${onnxModelPath}`).toBe(true);
+
+      const games = Math.max(2, Number(process.env.ARENA_GAMES ?? '100'));
+      const dets = Math.max(1, Number(process.env.ARENA_DETS ?? '2'));
+      const sims = Math.max(1, Number(process.env.ARENA_SIMS ?? '8'));
+      const tierEnv = (process.env.ARENA_TIER ?? 'all').toLowerCase();
+      const tiers: HeuristicTierId[] =
+        tierEnv === 'all'
+          ? ALL_TIERS
+          : (tierEnv.split(',').filter((t): t is HeuristicTierId =>
+              t === 'beginner' || t === 'intermediate' || t === 'peak'
+            ));
+      expect(tiers.length).toBeGreaterThan(0);
+
+      const { evaluator, isFp16, dispose } = await createNodeOnnxEvaluator(onnxModelPath!);
+      console.log(
+        `\n[Arena] Loaded ${onnxModelPath} (${isFp16 ? 'FP16' : 'FP32'}) | ${games} paired games/tier | ${dets} det x ${sims} sims`
+      );
+
+      const summaries: ArenaMatchSummary[] = [];
+      try {
+        for (const tier of tiers) {
+          const res = await runTransformerVsHeuristicMatch(evaluator, tier, {
+            games,
+            determinizations: dets,
+            simsPerDet: sims,
+            onProgress: (done, total, cur) => {
+              console.log(
+                `  [${cur.tierLabel}] ${done}/${total} -> Transformer W=${cur.transformerWins} L=${cur.heuristicWins} D=${cur.draws} (${cur.transformerScorePct.toFixed(1)}%, ${cur.elapsedSec.toFixed(1)}s)`
+              );
+            }
+          });
+          summaries.push(res);
+          expect(res.transformerWins + res.heuristicWins + res.draws).toBe(games);
+        }
+      } finally {
+        await dispose();
+      }
+
+      console.log(formatScorecard(onnxModelPath!, summaries));
+    },
+    3_600_000 // Up to 60 min timeout for full 3 x 100 = 300-game ONNX benchmark
+  );
+});

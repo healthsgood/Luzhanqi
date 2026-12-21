@@ -12,6 +12,9 @@ coverage/
 *.log
 npm-debug.log*
 
+# Scratch/local ONNX test weights placed directly in public/ (publish final models under public/models/ explicitly)
+public/*.onnx
+
 # Junqi-Zero training artifacts (keep web repo lean; only export final compact ONNX models)
 junqi-zero/.venv/
 junqi-zero/.pytest_cache/
