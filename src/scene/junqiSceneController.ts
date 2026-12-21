@@ -44,6 +44,7 @@ import { AIWorkerRequest, AIWorkerResponse } from '../workers/ai.worker';
 import { BOARD_LAYOUT, getNodeWorldPos, getPaperHeightAt } from './boardLayout';
 import { CameraViewMode, FixedCameraRig } from './cameraRig';
 import { loadSavedMatch, loadSavedRules, saveMatch, saveRules } from './persistence';
+import { SpecialEffectsManager } from './specialEffects';
 import {
   buildCurvedCourtyardSweep,
   buildFoldedPaperBoard,
@@ -135,7 +136,10 @@ export class JunqiSceneController {
   private readonly engine = new JunqiGameEngine(loadSavedRules());
   private readonly audio = new JunqiAudioManager();
   private readonly scene = new Scene();
+  private readonly fx: SpecialEffectsManager;
   private readonly cameraRig: FixedCameraRig;
+  private shakeIntensity = 0;
+  private shakeRemaining = 0;
   private readonly raycaster = new Raycaster();
   private readonly pointerNDC = new Vector2();
 
@@ -291,6 +295,7 @@ export class JunqiSceneController {
     // Worn folded paper board resting directly on the courtyard dirt
     this.scene.add(buildFoldedPaperBoard(this.paperTextures));
     this.scene.add(this.piecesGroup);
+    this.fx = new SpecialEffectsManager(this.scene);
 
     // Shared piece geometries & materials (Safari-safe <= 25 textures)
     this.pieceBodyGeo = createChamferedPieceBodyGeometry();
@@ -480,6 +485,7 @@ export class JunqiSceneController {
     this.cancelPendingAI();
     this.isAnimatingAction = false;
     this.clearSelection();
+    this.fx.clearAll();
     this.engine.startNewRandomGame();
     saveMatch(this.engine.exportSnapshot());
     this.rebuildBoardVisuals();
@@ -533,6 +539,7 @@ export class JunqiSceneController {
     if (this.isAiThinking || this.isAnimatingAction) return;
     if (this.engine.undo()) {
       this.clearSelection();
+      this.fx.clearAll();
       this.rebuildBoardVisuals();
       saveMatch(this.engine.exportSnapshot());
       this.audio.playSelect();
@@ -586,6 +593,7 @@ export class JunqiSceneController {
     }
 
     this.audio.dispose();
+    this.fx.dispose();
     this.paperTextures.dispose();
     this.pieceTextureCache.dispose();
 
@@ -785,11 +793,30 @@ export class JunqiSceneController {
       }
 
       this.audio.playFlip();
+      if (evt.attackerRank !== null) {
+        const fp = getNodeWorldPos(evt.fromNode);
+        const fPos = new Vector3(fp.x, getPaperHeightAt(fp.x, fp.z) + 0.08, fp.z);
+        if (evt.attackerRank === PieceRank.Flag) {
+          this.fx.spawnFlagPopup(fPos, evt.actorSide);
+          this.audio.playSpecialChime();
+        } else if (evt.attackerRank === PieceRank.Bomb) {
+          this.fx.spawnBombPopup(fPos);
+          this.audio.playDangerReveal(true);
+        } else if (evt.attackerRank === PieceRank.Landmine) {
+          this.fx.spawnMinePopup(fPos);
+          this.audio.playDangerReveal(false);
+        } else if (evt.attackerRank === PieceRank.Commander) {
+          this.fx.spawnCommanderReveal(fPos);
+          this.audio.playCommanderReveal();
+        } else if (evt.attackerRank === PieceRank.Engineer) {
+          this.fx.spawnEngineerReveal(fPos);
+          this.audio.playEngineerReveal();
+        }
+      }
       if (evt.assignedColors) {
         const p0Color = this.engine.player0Side === Side.Red ? '红方' : '蓝方';
         this.showToast(`定色完成：你执${p0Color}`);
       } else if (evt.flagExposed) {
-        this.audio.playSpecialChime();
         this.showToast(`军旗暴露！需先清除对方 3 颗地雷`);
       } else if (evt.attackerRank !== null) {
         const sideLabel = evt.actorSide === Side.Red ? '红方' : '蓝方';
@@ -818,16 +845,28 @@ export class JunqiSceneController {
       this.audio.playSlide(dur);
 
       window.setTimeout(() => {
+        const tp = getNodeWorldPos(evt.toNode);
+        const tPos = new Vector3(tp.x, getPaperHeightAt(tp.x, tp.z) + 0.08, tp.z);
+        const defenderSide = evt.actorSide === Side.Red ? Side.Blue : Side.Red;
+        const mineClearedNow =
+          evt.defenderRank === PieceRank.Landmine &&
+          (evt.outcome === CombatOutcome.AttackerWins || evt.outcome === CombatOutcome.BothDestroyed);
+
         if (evt.outcome === CombatOutcome.AttackerWins && defenderVp) {
           this.removeVisualPiece(defenderVp);
-          this.audio.playCapture();
           if (evt.defenderRank === PieceRank.Landmine) {
-            this.audio.playSpecialChime();
+            // 3. Engineer disarms landmine
+            this.fx.spawnMineDisarm(tPos);
+            this.audio.playMineDisarm();
             this.showToast('排雷成功！');
           } else if (evt.defenderRank === PieceRank.Flag) {
-            this.audio.playSpecialChime();
+            // 5. Victory flag capture celebration
+            this.fx.spawnVictoryFlag(tPos, evt.actorSide);
+            this.audio.playFlagVictory();
+          } else {
+            this.audio.playCapture();
+            this.spawnBurst(evt.toNode, 0xffd54f);
           }
-          this.spawnBurst(evt.toNode, 0xffd54f);
         } else if (evt.outcome === CombatOutcome.DefenderWins && attackerVp) {
           this.removeVisualPiece(attackerVp);
           this.audio.playCapture();
@@ -835,11 +874,30 @@ export class JunqiSceneController {
         } else if (evt.outcome === CombatOutcome.BothDestroyed) {
           if (attackerVp) this.removeVisualPiece(attackerVp);
           if (defenderVp) this.removeVisualPiece(defenderVp);
-          this.audio.playExplosion();
-          this.spawnBurst(evt.toNode, 0xff7043);
+          const isBombTrade = evt.attackerRank === PieceRank.Bomb || evt.defenderRank === PieceRank.Bomb;
+          if (isBombTrade) {
+            // 2a. Bomb mutual destruction
+            this.fx.spawnBombExplosion(tPos);
+            this.audio.playExplosion();
+            this.triggerShake(0.24, 0.28);
+          } else {
+            // 2b. Equal-rank mutual destruction
+            this.fx.spawnEqualClash(tPos);
+            this.audio.playEqualClash();
+            this.triggerShake(0.12, 0.16);
+          }
           this.showToast('同归于尽！');
         } else {
           this.audio.playFlip();
+        }
+
+        // 4. All 3 enemy mines cleared!
+        if (mineClearedNow && this.engine.countRemainingMines(defenderSide) === 0) {
+          window.setTimeout(() => {
+            if (this.disposed) return;
+            this.fx.spawnAllMinesCleared(new Vector3(0, 0.12, 0));
+            this.audio.playAllMinesCleared();
+          }, 220);
         }
 
         this.onActionAnimComplete(evt);
@@ -852,7 +910,9 @@ export class JunqiSceneController {
   private onActionAnimComplete(evt: BattleEvent): void {
     this.isAnimatingAction = false;
     if (evt.resultingPhase !== GamePhase.Playing) {
-      this.audio.playResult(evt.resultingPhase === GamePhase.Player0Win);
+      if (evt.resultingReason !== EndReason.FlagCaptured) {
+        this.audio.playResult(evt.resultingPhase === GamePhase.Player0Win);
+      }
       this.emitState();
       return;
     }
@@ -861,6 +921,11 @@ export class JunqiSceneController {
     if (this.engine.rules.isPvE && this.engine.currentTurn === PlayerSlot.Player1) {
       this.scheduleAIMove();
     }
+  }
+
+  private triggerShake(intensity: number, duration: number): void {
+    this.shakeIntensity = Math.max(this.shakeIntensity, intensity);
+    this.shakeRemaining = Math.max(this.shakeRemaining, duration);
   }
 
   private removeVisualPiece(vp: VisualPiece): void {
@@ -1290,8 +1355,18 @@ export class JunqiSceneController {
 
     this.updateWeather(dt);
     this.updateAnimations(dt);
+    this.fx.update(dt);
     this.updateRain(dt);
     this.cameraRig.update(dt);
+
+    // Subtle micro-shake on bomb explosion / equal-rank clash
+    if (this.shakeRemaining > 0) {
+      this.shakeRemaining = Math.max(0, this.shakeRemaining - dt);
+      const decay = this.shakeRemaining / 0.28;
+      this.cameraRig.camera.position.x += (Math.random() - 0.5) * this.shakeIntensity * decay;
+      this.cameraRig.camera.position.z += (Math.random() - 0.5) * this.shakeIntensity * decay;
+      if (this.shakeRemaining <= 0) this.shakeIntensity = 0;
+    }
 
     this.renderer.render(this.scene, this.cameraRig.camera);
     this.rafId = requestAnimationFrame(this.loop);

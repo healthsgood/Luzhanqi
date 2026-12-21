@@ -179,6 +179,155 @@ export class JunqiAudioManager {
     });
   }
 
+  /** Dignified brass horn double-note when Commander (司令) is revealed */
+  playCommanderReveal(): void {
+    if (!this.canPlayVoice() || !this.ctx || !this.eventGain) return;
+    const now = this.ctx.currentTime;
+    [293.66, 440.0].forEach((freq, i) => {
+      if (!this.ctx || !this.eventGain) return;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sawtooth';
+      const lp = this.ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(950, now + i * 0.11);
+      osc.frequency.setValueAtTime(freq, now + i * 0.11);
+      const env = this.ctx.createGain();
+      const t = now + i * 0.11;
+      env.gain.setValueAtTime(0.001, t);
+      env.gain.linearRampToValueAtTime(0.14, t + 0.03);
+      env.gain.exponentialRampToValueAtTime(0.001, t + 0.42);
+      osc.connect(lp).connect(env).connect(this.eventGain);
+      this.trackVoice(osc, t, 0.44);
+    });
+  }
+
+  /** Crisp metallic click when Engineer (工兵) is revealed */
+  playEngineerReveal(): void {
+    if (!this.canPlayVoice() || !this.ctx || !this.eventGain) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(660, now);
+    osc.frequency.exponentialRampToValueAtTime(990, now + 0.07);
+    const env = this.ctx.createGain();
+    env.gain.setValueAtTime(0.14, now);
+    env.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+    osc.connect(env).connect(this.eventGain);
+    this.trackVoice(osc, now, 0.2);
+  }
+
+  /** Heavy metallic alert thud when Bomb or Landmine is revealed */
+  playDangerReveal(isBomb: boolean): void {
+    if (!this.canPlayVoice() || !this.ctx || !this.eventGain) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    osc.type = isBomb ? 'sawtooth' : 'triangle';
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(isBomb ? 600 : 480, now);
+    osc.frequency.setValueAtTime(isBomb ? 190 : 145, now);
+    osc.frequency.exponentialRampToValueAtTime(isBomb ? 78 : 66, now + 0.26);
+    const env = this.ctx.createGain();
+    env.gain.setValueAtTime(0.2, now);
+    env.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+    osc.connect(lp).connect(env).connect(this.eventGain);
+    this.trackVoice(osc, now, 0.3);
+  }
+
+  /** Metallic clash for equal-rank mutual destruction */
+  playEqualClash(): void {
+    if (!this.canPlayVoice() || !this.ctx || !this.eventGain || !this.noiseBuffer) return;
+    const now = this.ctx.currentTime;
+    const nSrc = this.ctx.createBufferSource();
+    nSrc.buffer = this.noiseBuffer;
+    const hp = this.ctx.createBiquadFilter();
+    hp.type = 'bandpass';
+    hp.frequency.setValueAtTime(2200, now);
+    hp.Q.value = 2.4;
+    const nEnv = this.ctx.createGain();
+    nEnv.gain.setValueAtTime(0.24, now);
+    nEnv.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    nSrc.connect(hp).connect(nEnv).connect(this.eventGain);
+    this.trackVoice(nSrc, now, 0.18);
+
+    [330, 311.13].forEach((f) => {
+      if (!this.ctx || !this.eventGain) return;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(f, now);
+      osc.frequency.exponentialRampToValueAtTime(140, now + 0.24);
+      const env = this.ctx.createGain();
+      env.gain.setValueAtTime(0.18, now);
+      env.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
+      osc.connect(env).connect(this.eventGain);
+      this.trackVoice(osc, now, 0.28);
+    });
+  }
+
+  /** Crisp mechanical disarm click + chime when Engineer clears a landmine */
+  playMineDisarm(): void {
+    if (!this.canPlayVoice() || !this.ctx || !this.eventGain) return;
+    const now = this.ctx.currentTime;
+    [523.25, 659.25, 783.99].forEach((freq, i) => {
+      if (!this.ctx || !this.eventGain) return;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'triangle';
+      const t = now + i * 0.065;
+      osc.frequency.setValueAtTime(freq, t);
+      const env = this.ctx.createGain();
+      env.gain.setValueAtTime(0.001, t);
+      env.gain.linearRampToValueAtTime(0.16, t + 0.015);
+      env.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
+      osc.connect(env).connect(this.eventGain);
+      this.trackVoice(osc, t, 0.26);
+    });
+  }
+
+  /** Heroic 3-note ascending brass fanfare when all 3 enemy mines are cleared! */
+  playAllMinesCleared(): void {
+    if (!this.canPlayVoice() || !this.ctx || !this.eventGain) return;
+    const now = this.ctx.currentTime;
+    [392.0, 523.25, 659.25].forEach((freq, i) => {
+      if (!this.ctx || !this.eventGain) return;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sawtooth';
+      const lp = this.ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      const t = now + i * 0.12;
+      lp.frequency.setValueAtTime(1150, t);
+      osc.frequency.setValueAtTime(freq, t);
+      const env = this.ctx.createGain();
+      env.gain.setValueAtTime(0.001, t);
+      env.gain.linearRampToValueAtTime(0.16, t + 0.03);
+      env.gain.exponentialRampToValueAtTime(0.001, t + 0.48);
+      osc.connect(lp).connect(env).connect(this.eventGain);
+      this.trackVoice(osc, t, 0.5);
+    });
+  }
+
+  /** Triumphant flag capture victory horn fanfare */
+  playFlagVictory(): void {
+    if (!this.canPlayVoice() || !this.ctx || !this.eventGain) return;
+    const now = this.ctx.currentTime;
+    const notes = [392.0, 523.25, 659.25, 783.99, 1046.5];
+    notes.forEach((freq, i) => {
+      if (!this.ctx || !this.eventGain) return;
+      const osc = this.ctx.createOscillator();
+      osc.type = i === notes.length - 1 ? 'sawtooth' : 'triangle';
+      const lp = this.ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      const t = now + i * 0.11;
+      lp.frequency.setValueAtTime(1400, t);
+      osc.frequency.setValueAtTime(freq, t);
+      const env = this.ctx.createGain();
+      env.gain.setValueAtTime(0.001, t);
+      env.gain.linearRampToValueAtTime(i === notes.length - 1 ? 0.18 : 0.2, t + 0.03);
+      env.gain.exponentialRampToValueAtTime(0.001, t + (i === notes.length - 1 ? 0.95 : 0.36));
+      osc.connect(lp).connect(env).connect(this.eventGain);
+      this.trackVoice(osc, t, i === notes.length - 1 ? 1.0 : 0.4);
+    });
+  }
+
   /** Match end fanfare */
   playResult(win: boolean): void {
     if (!this.canPlayVoice() || !this.ctx || !this.eventGain) return;
