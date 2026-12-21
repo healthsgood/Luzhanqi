@@ -795,15 +795,15 @@ export class JunqiSceneController {
       this.audio.playFlip();
       if (evt.attackerRank !== null) {
         const fp = getNodeWorldPos(evt.fromNode);
-        const fPos = new Vector3(fp.x, getPaperHeightAt(fp.x, fp.z) + 0.08, fp.z);
+        const fPos = new Vector3(fp.x, getPaperHeightAt(fp.x, fp.z) + 0.04, fp.z);
         if (evt.attackerRank === PieceRank.Flag) {
-          this.fx.spawnFlagPopup(fPos, evt.actorSide);
+          this.fx.spawnFlagReveal(fPos, evt.actorSide);
           this.audio.playSpecialChime();
         } else if (evt.attackerRank === PieceRank.Bomb) {
-          this.fx.spawnBombPopup(fPos);
+          this.fx.spawnDangerReveal(fPos, true);
           this.audio.playDangerReveal(true);
         } else if (evt.attackerRank === PieceRank.Landmine) {
-          this.fx.spawnMinePopup(fPos);
+          this.fx.spawnDangerReveal(fPos, false);
           this.audio.playDangerReveal(false);
         } else if (evt.attackerRank === PieceRank.Commander) {
           this.fx.spawnCommanderReveal(fPos);

@@ -221,6 +221,21 @@ export class SpecialEffectsManager {
     this.spawnRing(pos, 0xffca28, 2.0, 0.46, 0.76);
   }
 
+  /** Non-occluding ground reveal ring for Flag (军旗) */
+  spawnFlagReveal(pos: Vector3, side: Side): void {
+    const color = side === Side.Red ? 0xe53935 : 0x42a5f5;
+    this.spawnRing(pos, color, 2.8, 0.65, 0.9);
+    this.spawnRing(pos, 0xffd54f, 2.0, 0.48, 0.8);
+    this.spawnRadialParticles(pos, color, 8, 2.2, 0.48, true);
+  }
+
+  /** Non-occluding ground reveal ring for Bomb (炸弹) & Landmine (地雷) */
+  spawnDangerReveal(pos: Vector3, isBomb: boolean): void {
+    const color = isBomb ? 0xff7043 : 0xffca28;
+    this.spawnRing(pos, color, 2.5, 0.55, 0.88);
+    this.spawnRadialParticles(pos, color, 6, 1.9, 0.4, true);
+  }
+
   /** 1. Commander reveal golden double ring */
   spawnCommanderReveal(pos: Vector3): void {
     this.spawnRing(pos, 0xffd54f, 3.0, 0.65, 0.92);
@@ -266,10 +281,10 @@ export class SpecialEffectsManager {
     this.spawnRadialParticles(pos, 0xffe082, 12, 3.5, 0.48, true);
   }
 
-  /** 3. Engineer disarms landmine */
+  /** 3. Engineer disarms landmine (non-occluding green ring + particles) */
   spawnMineDisarm(pos: Vector3): void {
-    this.spawnMinePopup(pos);
-    this.spawnRing(pos, 0x66bb6a, 2.9, 0.58, 0.92);
+    this.spawnRing(pos, 0x66bb6a, 3.0, 0.6, 0.92);
+    this.spawnRing(pos, 0xa5d6a7, 2.1, 0.45, 0.82);
     this.spawnRadialParticles(pos, 0x81c784, 10, 2.8, 0.55, true);
   }
 
