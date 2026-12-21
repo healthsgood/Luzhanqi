@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { createInitialAIBrain, evolveAIBrain, getAIBrainLevel } from '../aiBrain';
 import { BoardGraph } from '../boardGraph';
+import { JunqiAI } from '../junqiAI';
 import {
   CaptureSpecialRule,
   CombatOutcome,
@@ -313,5 +315,71 @@ describe('JunqiCore', () => {
     expect(engine.getPieceAt(b0)).not.toBeNull();
     expect(engine.getPieceAt(b1)).toBeNull();
     expect(engine.stats.undoCount).toBe(1);
+  });
+
+  it('AIBrain_StartsGentleAndGrowsStrongerOverMatches', () => {
+    let brain = createInitialAIBrain();
+    expect(getAIBrainLevel(brain)).toBe(1);
+    expect(brain.skill).toBeCloseTo(0.2, 2);
+
+    for (let i = 0; i < 15; i++) {
+      brain = evolveAIBrain(brain, {
+        aiResult: -1,
+        totalSteps: 48,
+        playerFlips: 14,
+        playerMoves: 10,
+        playerCampMoves: 4,
+        playerBombTrades: 2,
+        playerMinesCleared: 3,
+        aiMinesCleared: 1,
+        avgPredictedEval: 0.1
+      });
+    }
+
+    expect(brain.gamesPlayed).toBe(15);
+    expect(getAIBrainLevel(brain)).toBeGreaterThanOrEqual(6);
+    expect(brain.weights.threatCaution).toBeGreaterThan(1.0);
+    expect(brain.weights.threatCaution).toBeLessThanOrEqual(1.75);
+    expect(brain.opponent.bombAggression).toBeGreaterThan(0.5);
+  });
+
+  it('JunqiAI_CapturesExposedFlagImmediately_EvenAtLowSkill', () => {
+    const engine = new JunqiGameEngine();
+    const engNode = BoardGraph.toIndex(11, 0);
+    const flagNode = BoardGraph.toIndex(11, 1);
+
+    engine.loadCustomBoard(
+      [
+        makePiece(1, Side.Blue, PieceRank.Engineer, engNode),
+        makePiece(2, Side.Red, PieceRank.Flag, flagNode),
+        makePiece(3, Side.Red, PieceRank.Platoon, BoardGraph.toIndex(0, 0))
+      ],
+      PlayerSlot.Player1,
+      Side.Red
+    );
+
+    const ai = new JunqiAI();
+    const res = ai.chooseActionWithEval(engine, { brain: createInitialAIBrain() });
+    expect(res.action).not.toBeNull();
+    expect(res.action!.fromNode).toBe(engNode);
+    expect(res.action!.toNode).toBe(flagNode);
+  });
+
+  it('JunqiAI_HighSkillDecidesFastWithinBudget', () => {
+    const engine = new JunqiGameEngine();
+    engine.startNewRandomGame(99);
+    // Flip a few pieces to create a mid-game position
+    engine.tryExecuteAction(flipAction(BoardGraph.toIndex(0, 0)));
+    engine.tryExecuteAction(flipAction(BoardGraph.toIndex(11, 0)));
+    engine.tryExecuteAction(flipAction(BoardGraph.toIndex(5, 0)));
+
+    const maxBrain = { ...createInitialAIBrain(), skill: 1.0 };
+    const ai = new JunqiAI();
+    const t0 = performance.now();
+    const res = ai.chooseActionWithEval(engine, { brain: maxBrain });
+    const elapsed = performance.now() - t0;
+
+    expect(res.action).not.toBeNull();
+    expect(elapsed).toBeLessThan(150);
   });
 });

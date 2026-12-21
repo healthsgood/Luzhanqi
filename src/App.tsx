@@ -1,6 +1,6 @@
-import { createSignal, For, onCleanup, onMount, Show } from 'solid-js';
+import { createSignal, onCleanup, onMount, Show } from 'solid-js';
+import { getAIBrainLevel } from './core/aiBrain';
 import {
-  AIDifficulty,
   CaptureSpecialRule,
   DrawRule,
   EndReason,
@@ -10,9 +10,9 @@ import {
   PlayerSlot,
   Side
 } from './core/enums';
-import { createDefaultRules, createEmptyStats, GameRulesConfig } from './core/types';
+import { createEmptyStats, GameRulesConfig } from './core/types';
 import { JunqiSceneController, RankCardInfo, SceneGameState } from './scene/junqiSceneController';
-import { loadSavedRules } from './scene/persistence';
+import { loadAIBrain, loadSavedRules } from './scene/persistence';
 import { resolveAutoWeatherPreset } from './scene/weatherPresets';
 import GameCanvas from './ui/GameCanvas';
 
@@ -43,6 +43,7 @@ const END_REASON_LABELS: Record<EndReason, string> = {
 };
 
 export default function App() {
+  const initialBrain = loadAIBrain();
   const [game, setGame] = createSignal<SceneGameState>({
     activePreset: resolveAutoWeatherPreset(),
     viewMode: 'menu',
@@ -53,7 +54,8 @@ export default function App() {
     player1Side: Side.None,
     isAiThinking: false,
     canUndo: false,
-    difficulty: loadSavedRules().difficulty,
+    aiLevel: getAIBrainLevel(initialBrain),
+    aiGamesPlayed: initialBrain.gamesPlayed,
     stats: createEmptyStats(),
     remainingRedMines: 3,
     remainingBlueMines: 3,
@@ -89,13 +91,6 @@ export default function App() {
     setRules(next);
     controller?.updateRules(partial);
   };
-
-  const diffOptions: Array<{ id: AIDifficulty; label: string }> = [
-    { id: AIDifficulty.Beginner, label: '入门' },
-    { id: AIDifficulty.Intermediate, label: '进阶' },
-    { id: AIDifficulty.Master, label: '大师' },
-    { id: AIDifficulty.Grandmaster, label: '宗师' }
-  ];
 
   const hasStartedMatch = () => game().stats.totalSteps > 0 && game().phase === GamePhase.Playing;
 
@@ -277,21 +272,18 @@ export default function App() {
 
             <div style="display:flex;flex-direction:column;gap:12px;font-size:14px;">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
-                <span style="color:#f2dfbc;font-weight:700;">难度等级</span>
-                <div style="display:flex;gap:6px;">
-                  <For each={diffOptions}>
-                    {(opt) => (
-                      <button
-                        type="button"
-                        class={`junqi-btn junqi-btn-chip ${
-                          game().difficulty === opt.id ? 'junqi-btn-chip-active' : ''
-                        }`}
-                        onClick={() => controller?.setDifficulty(opt.id)}
-                      >
-                        {opt.label}
-                      </button>
-                    )}
-                  </For>
+                <span style="color:#f2dfbc;font-weight:700;">对手棋力</span>
+                <div style="display:flex;align-items:center;gap:10px;">
+                  <span style="color:#ffe1a3;font-weight:700;">
+                    Lv.{game().aiLevel} · 已对弈 {game().aiGamesPlayed} 局
+                  </span>
+                  <button
+                    type="button"
+                    class="junqi-btn junqi-btn-chip"
+                    onClick={() => controller?.resetAIBrain()}
+                  >
+                    重置
+                  </button>
                 </div>
               </div>
 

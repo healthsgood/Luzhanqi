@@ -1,9 +1,11 @@
+import { AIBrainState, createInitialAIBrain, sanitizeAIBrain } from '../core/aiBrain';
 import { BattleEvent, createDefaultRules, GameRulesConfig } from '../core/types';
 import { GameSnapshot } from '../core/undoStack';
 
 const RULES_KEY = 'junqi_rules_v1';
 const MATCH_KEY = 'junqi_match_v1';
 const LAST_MOVE_KEY = 'junqi_last_move_v1';
+const AI_BRAIN_KEY = 'junqi_ai_brain_v1';
 
 export function loadSavedRules(): GameRulesConfig {
   if (typeof window === 'undefined' || !window.localStorage) {
@@ -83,4 +85,32 @@ export function saveLastMove(evt: BattleEvent | null): void {
   } catch {
     // ignore
   }
+}
+
+export function loadAIBrain(): AIBrainState {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return createInitialAIBrain();
+  }
+  try {
+    const raw = window.localStorage.getItem(AI_BRAIN_KEY);
+    if (!raw) return createInitialAIBrain();
+    return sanitizeAIBrain(JSON.parse(raw) as Partial<AIBrainState>);
+  } catch {
+    return createInitialAIBrain();
+  }
+}
+
+export function saveAIBrain(brain: AIBrainState): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(AI_BRAIN_KEY, JSON.stringify(brain));
+  } catch {
+    // ignore
+  }
+}
+
+export function resetSavedAIBrain(): AIBrainState {
+  const fresh = createInitialAIBrain();
+  saveAIBrain(fresh);
+  return fresh;
 }
