@@ -50,18 +50,30 @@ python -m junqi_zero.train \
   --train-steps-per-iter 32
 ```
 
-**128GB M3 Max 极限榨干推荐配置（支持直接 `--resume` 接续 PyTorch 的 `latest.pt`）：**
+**128GB M3 Max 最佳实践（DeepSeek-R1 / AlphaGo 双阶段：5 分钟 SFT 冷启动 → 纯 MLX 自我对弈超越上限）：**
 ```bash
+# 第一步：用严格零作弊 Rust 战术教师做 ~5 分钟 SFT 冷启动（第 0 轮即可打赢初级启发式 AI）
+python -m junqi_zero.mlx_sft \
+  --out runs/m3max_tf_v3/sft_init.pt \
+  --games 4000 \
+  --epochs 6 \
+  --batch-size 512 \
+  --channels 128 \
+  --num-blocks 8 \
+  --num-heads 8
+
+# 第二步：接续 sft_init.pt 开启 100% 纯自我对弈 MLX RL（脱离教师天花板，动态 FPU + 防重复作弊）
 python -m junqi_zero.train \
   --device mlx \
-  --run-dir runs/m3max_tf_v2 \
-  --resume runs/m3max_tf_v2/latest.pt \
+  --run-dir runs/m3max_tf_v3 \
+  --resume runs/m3max_tf_v3/sft_init.pt \
   --arch transformer \
   --optimizer muon \
+  --lr 3e-4 \
   --iterations 2000 \
   --parallel-games 128 \
   --determinizations 2 \
-  --sims-per-det 16 \
+  --sims-per-det 32 \
   --replay-capacity 1000000 \
   --batch-size 512 \
   --train-steps-per-iter 64 \

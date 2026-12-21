@@ -48,6 +48,7 @@ interface MctsNode {
   valueSums: Float32Array;
   children: Int32Array; // -1 if unallocated
   totalVisits: number;
+  rawValue: number;
   expanded: boolean;
 }
 
@@ -59,6 +60,7 @@ function createEmptyNode(): MctsNode {
     valueSums: new Float32Array(0),
     children: new Int32Array(0),
     totalVisits: 0,
+    rawValue: 0,
     expanded: false
   };
 }
@@ -116,12 +118,15 @@ class SingleDetTree {
       }
 
       const sqrtN = Math.sqrt(node.totalVisits + 1);
+      // KataGo Dynamic FPU: relative to node.rawValue so leading positions still explore captures/flips!
+      const fpuReduction = nodeIdx === 0 ? 0.10 : 0.25;
+      const fpu = Math.max(-1, Math.min(1, node.rawValue - fpuReduction));
       let bestEdge = 0;
       let bestScore = -Infinity;
 
       for (let i = 0; i < node.actions.length; i++) {
         const n = node.visits[i];
-        const q = n > 0 ? node.valueSums[i] / n : 0;
+        const q = n > 0 ? node.valueSums[i] / n : fpu;
         const u = (this.cPuct * node.priors[i] * sqrtN) / (1 + n);
         const s = q + u;
         if (s > bestScore) {
@@ -194,14 +199,15 @@ class SingleDetTree {
       priors.fill(u);
     }
 
+    const clampedV = Math.max(-1, Math.min(1, Number.isFinite(value) ? value : 0));
     node.actions = actionIds;
     node.priors = priors;
     node.visits = new Int32Array(legal.length);
     node.valueSums = new Float32Array(legal.length);
     node.children = new Int32Array(legal.length).fill(-1);
+    node.rawValue = clampedV;
     node.expanded = true;
 
-    const clampedV = Math.max(-1, Math.min(1, Number.isFinite(value) ? value : 0));
     this.backupLeafValue(clampedV, leafEngine.currentTurn);
   }
 

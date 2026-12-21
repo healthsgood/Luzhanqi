@@ -1,6 +1,7 @@
 mod engine;
 mod graph;
 mod mcts;
+mod teacher;
 
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -9,6 +10,14 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 
 fn f32_slice_as_bytes(slice: &[f32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, slice.len() * 4) }
+}
+
+fn u32_slice_as_bytes(slice: &[u32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, slice.len() * 4) }
+}
+
+fn u16_slice_as_bytes(slice: &[u16]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, slice.len() * 2) }
 }
 
 fn bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
@@ -25,6 +34,7 @@ use crate::engine::{
 };
 use crate::graph::{COLS, NODE_COUNT, ROWS};
 use crate::mcts::BatchedIsmcts;
+use crate::teacher::generate_teacher_dataset;
 
 #[pyclass(name = "RulesConfig")]
 #[derive(Clone)]
@@ -100,6 +110,8 @@ impl PyGameEngine {
     fn current_turn(&self) -> u8 { self.state.current_turn }
     #[getter]
     fn phase(&self) -> u8 { self.state.phase as u8 }
+    #[getter]
+    fn draw_cause(&self) -> u8 { self.state.draw_cause as u8 }
     #[getter]
     fn is_over(&self) -> bool { self.state.phase != GamePhase::Playing }
     #[getter]
@@ -211,6 +223,43 @@ impl PyBatchedIsmcts {
     }
 }
 
+/// Generate a fast zero-cheating tactical teacher dataset across all 16 rule combos in pure Rust.
+/// Returns `(num_pos, decisive_games, avg_steps, spatial_u8, global_f32, values_f32, pol_offsets_u32, pol_actions_u16, pol_probs_f32)`.
+#[pyfunction]
+#[pyo3(signature = (num_games, seed=2026, max_total_steps=360))]
+fn generate_teacher_games<'py>(
+    py: Python<'py>,
+    num_games: usize,
+    seed: u64,
+    max_total_steps: u16,
+) -> (
+    usize,
+    usize,
+    f32,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+) {
+    let ds = py.allow_threads(|| {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+        generate_teacher_dataset(num_games, max_total_steps, &mut rng)
+    });
+    (
+        ds.num_positions,
+        ds.decisive_games,
+        ds.avg_steps,
+        PyBytes::new(py, &ds.spatial_u8),
+        PyBytes::new(py, f32_slice_as_bytes(&ds.global_f32)),
+        PyBytes::new(py, f32_slice_as_bytes(&ds.values_f32)),
+        PyBytes::new(py, u32_slice_as_bytes(&ds.pol_offsets_u32)),
+        PyBytes::new(py, u16_slice_as_bytes(&ds.pol_actions_u16)),
+        PyBytes::new(py, f32_slice_as_bytes(&ds.pol_probs_f32)),
+    )
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ROWS", ROWS)?;
@@ -222,6 +271,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRulesConfig>()?;
     m.add_class::<PyGameEngine>()?;
     m.add_class::<PyBatchedIsmcts>()?;
+    m.add_function(wrap_pyfunction!(generate_teacher_games, m)?)?;
     Ok(())
 }
 
@@ -229,7 +279,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 mod tests {
     use super::*;
     use rand::Rng;
-    use crate::engine::{Piece, Side, RANK_ENGINEER, RANK_FLAG, RANK_LANDMINE};
+    use crate::engine::{DrawCause, Piece, Side, RANK_ENGINEER, RANK_FLAG, RANK_LANDMINE};
     use crate::graph::BoardGraph;
 
     #[test]
@@ -328,6 +378,8 @@ mod tests {
             player0_side: Side::Red,
             player1_side: Side::Blue,
             phase: GamePhase::Playing,
+            draw_cause: DrawCause::None,
+            draw_initiator: 255,
             total_steps: 20,
             steps_since_capture: 0,
             last_to_node: None,
@@ -378,6 +430,8 @@ mod tests {
             player0_side: Side::Red,
             player1_side: Side::Blue,
             phase: GamePhase::Playing,
+            draw_cause: DrawCause::None,
+            draw_initiator: 255,
             total_steps: 20,
             steps_since_capture: 0,
             last_to_node: None,
@@ -428,23 +482,59 @@ mod tests {
             player0_side: Side::Red,
             player1_side: Side::Blue,
             phase: GamePhase::Draw,
+            draw_cause: DrawCause::MaxTotalSteps,
+            draw_initiator: 255,
             total_steps: 200,
             steps_since_capture: 90,
             last_to_node: None,
             dead_counts: [[0; 12]; 2],
             recent_hashes: Vec::new(),
         };
-        // Even draw has slight draw contempt (-0.06) for both sides
+        // Even draw has slight draw contempt (-0.08) for both sides
         assert!(st.adjudicated_value(0) < 0.0);
         assert!(st.adjudicated_value(1) < 0.0);
 
-        // Blue loses Commander(11), Corps(10), and 2 Landmines -> Red strongly positive, Blue strongly negative!
+        // Blue loses Commander(11), Corps(10), and 2 Landmines -> Red strongly positive on MaxTotalSteps!
         st.dead_counts[1][11] = 1;
         st.dead_counts[1][10] = 1;
         st.dead_counts[1][RANK_LANDMINE as usize] = 2;
         let v_red = st.adjudicated_value(0);
         let v_blue = st.adjudicated_value(1);
-        assert!(v_red > 0.35 && v_red < 0.70, "Red advantage should be strong soft positive: {}", v_red);
+        assert!(v_red > 0.30 && v_red < 0.60, "Red advantage should be strong soft positive: {}", v_red);
         assert!(v_blue < -0.45 && v_blue > -0.75, "Blue disadvantage should be strong soft negative: {}", v_blue);
+
+        // CRITICAL Regression: 3-fold Repetition MUST NEVER pay positive cash-out even when massively ahead!
+        st.draw_cause = DrawCause::Repetition;
+        st.draw_initiator = 0;
+        assert!(st.adjudicated_value(0) <= -0.30, "Repetition initiator must be heavily penalized!");
+        assert!(st.adjudicated_value(1) < 0.0, "Repetition non-initiator must still be negative!");
+
+        // No-capture passive stall MUST NEVER pay positive cash-out!
+        st.draw_cause = DrawCause::NoCaptureLimit;
+        assert!(st.adjudicated_value(0) <= -0.05, "No-capture stall must never yield positive reward!");
+    }
+
+    #[test]
+    fn teacher_is_strictly_zero_cheating_and_decisive() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(31415);
+        let mut st = GameState::new_random(RulesConfig::default(), &mut rng);
+        for n in [0u16, 5, 10, 55, 59] {
+            let _ = st.apply_action(n * 60 + n);
+        }
+        let det = st.determinize_fair(&mut rng);
+        let (a1, s1) = crate::teacher::score_legal_actions_zero_cheating(&st, None);
+        let (a2, s2) = crate::teacher::score_legal_actions_zero_cheating(&det, None);
+        assert_eq!(a1, a2);
+        assert_eq!(s1, s2, "Teacher scores MUST be bitwise invariant to hidden piece permutations!");
+
+        // Verify teacher plays decisive games cleanly
+        let ds = generate_teacher_dataset(12, 360, &mut rng);
+        assert!(ds.num_positions > 200);
+        assert!(
+            ds.decisive_games >= 6,
+            "Teacher should play strongly decisive games: {}/12 decisive, avg_steps={:.1}",
+            ds.decisive_games,
+            ds.avg_steps
+        );
     }
 }

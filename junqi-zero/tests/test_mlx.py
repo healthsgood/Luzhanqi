@@ -221,3 +221,25 @@ def test_mlx_eval_arena_and_draw_breakdown(tmp_path: Path) -> None:
     assert int(res["draw_rep"] + res["draw_no_cap"] + res["draw_step_cap"]) == int(res["draws"])
 
 
+def test_mlx_sft_warmstart_end_to_end(tmp_path: Path) -> None:
+    from junqi_zero.mlx_sft import SftConfig, run_sft_warmstart
+
+    out_ckpt = run_sft_warmstart(
+        SftConfig(
+            out=str(tmp_path / "sft_init.pt"),
+            games=20,
+            epochs=2,
+            batch_size=64,
+            channels=64,
+            num_blocks=2,
+            num_heads=4,
+            max_total_steps=200,
+        )
+    )
+    assert out_ckpt.exists()
+    loaded = torch.load(out_ckpt, map_location="cpu", weights_only=False)
+    assert loaded["iteration"] == 0
+    assert loaded["sft_games"] == 20
+
+
+

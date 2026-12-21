@@ -21,6 +21,7 @@ struct MctsNode {
     value_sums: Vec<f32>,
     children: Vec<Option<usize>>,
     total_visits: u32,
+    raw_value: f32,
     expanded: bool,
 }
 
@@ -33,6 +34,7 @@ impl MctsNode {
             value_sums: Vec::new(),
             children: Vec::new(),
             total_visits: 0,
+            raw_value: 0.0,
             expanded: false,
         }
     }
@@ -81,12 +83,15 @@ impl MctsTree {
             }
 
             let sqrt_n = ((node.total_visits as f32) + 1.0).sqrt();
+            // KataGo Dynamic FPU: relative to node.raw_value (prevents exploration freeze when V > 0!)
+            let fpu_reduction = if node_idx == 0 { 0.10 } else { 0.25 };
+            let fpu = (node.raw_value - fpu_reduction).clamp(-1.0, 1.0);
             let mut best_edge = 0usize;
             let mut best_score = f32::NEG_INFINITY;
 
             for i in 0..node.actions.len() {
                 let n = node.visits[i] as f32;
-                let q = if n > 0.0 { node.value_sums[i] / n } else { 0.0 };
+                let q = if n > 0.0 { node.value_sums[i] / n } else { fpu };
                 let u = self.c_puct * node.priors[i] * sqrt_n / (1.0 + n);
                 let score = q + u;
                 if score > best_score {
@@ -189,6 +194,7 @@ impl MctsTree {
             }
         }
 
+        let clamped_v = value.clamp(-1.0, 1.0);
         let len = legal.len();
         let node = &mut self.nodes[leaf_idx];
         node.actions = legal;
@@ -196,9 +202,10 @@ impl MctsTree {
         node.visits = vec![0; len];
         node.value_sums = vec![0.0; len];
         node.children = vec![None; len];
+        node.raw_value = clamped_v;
         node.expanded = true;
 
-        self.backup_leaf_value(value.clamp(-1.0, 1.0), state.current_turn);
+        self.backup_leaf_value(clamped_v, state.current_turn);
     }
 
     /// Backpropagate terminal/adjudicated outcome directly for every edge's `actor_turn` (100% sign-safe!).

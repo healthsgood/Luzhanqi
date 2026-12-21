@@ -52,6 +52,16 @@ pub enum GamePhase {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
+pub enum DrawCause {
+    None = 0,
+    Repetition = 1,
+    NoCaptureLimit = 2,
+    MaxTotalSteps = 3,
+    MutualElimination = 4,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum CombatOutcome {
     None = 0,
     AttackerWins = 1,
@@ -142,6 +152,9 @@ pub struct GameState {
     pub player0_side: Side,
     pub player1_side: Side,
     pub phase: GamePhase,
+    pub draw_cause: DrawCause,
+    /// Player slot (0 or 1) who played the move that triggered a repetition draw (255 = N/A)
+    pub draw_initiator: u8,
     pub total_steps: u16,
     pub steps_since_capture: u16,
     pub last_to_node: Option<u8>,
@@ -191,6 +204,8 @@ impl GameState {
             player0_side: Side::None,
             player1_side: Side::None,
             phase: GamePhase::Playing,
+            draw_cause: DrawCause::None,
+            draw_initiator: 255,
             total_steps: 0,
             steps_since_capture: 0,
             last_to_node: None,
@@ -554,11 +569,13 @@ impl GameState {
     }
 
     fn evaluate_end_conditions(&mut self) {
+        let last_actor = 1 - self.current_turn;
         if self.player0_side != Side::None {
             let p0_has = self.has_any_alive_movable(self.player0_side);
             let p1_has = self.has_any_alive_movable(self.player1_side);
             if !p0_has && !p1_has {
                 self.phase = GamePhase::Draw;
+                self.draw_cause = DrawCause::MutualElimination;
                 return;
             }
             if !p0_has {
@@ -582,16 +599,19 @@ impl GameState {
 
         if self.total_steps >= self.rules.max_total_steps {
             self.phase = GamePhase::Draw;
+            self.draw_cause = DrawCause::MaxTotalSteps;
             return;
         }
 
         if self.rules.draw_70_enabled && self.steps_since_capture >= 70 {
             self.phase = GamePhase::Draw;
+            self.draw_cause = DrawCause::NoCaptureLimit;
             return;
         }
 
         if self.rules.max_no_capture_steps > 0 && self.steps_since_capture >= self.rules.max_no_capture_steps {
             self.phase = GamePhase::Draw;
+            self.draw_cause = DrawCause::NoCaptureLimit;
             return;
         }
 
@@ -601,6 +621,8 @@ impl GameState {
         self.recent_hashes.push(pos_h);
         if seen >= 2 {
             self.phase = GamePhase::Draw;
+            self.draw_cause = DrawCause::Repetition;
+            self.draw_initiator = last_actor;
         }
     }
 
@@ -614,57 +636,83 @@ impl GameState {
         }
     }
 
+    #[inline]
+    pub const fn piece_weight(rank: u8) -> f32 {
+        match rank {
+            0 => 0.0,   // Flag
+            1 => 52.0,  // Landmine
+            2 => 84.0,  // Bomb
+            3 => 68.0,  // Engineer
+            4 => 20.0,  // Platoon
+            5 => 28.0,  // Company
+            6 => 38.0,  // Battalion
+            7 => 50.0,  // Regiment
+            8 => 64.0,  // Brigade
+            9 => 82.0,  // Division
+            10 => 100.0, // Corps
+            11 => 122.0, // Commander
+            _ => 0.0,
+        }
+    }
+
     /// Publicly deducible alive material score for `side` (ZERO cheating: uses only STANDARD_COUNTS - dead_counts).
     pub fn public_material_score(&self, side: Side) -> f32 {
         if side == Side::None {
             return 0.0;
         }
-        const WEIGHTS: [f32; 12] = [
-            0.0,   // Flag (always alive until game ends)
-            52.0,  // Landmine
-            84.0,  // Bomb
-            68.0,  // Engineer
-            20.0,  // Platoon
-            28.0,  // Company
-            38.0,  // Battalion
-            50.0,  // Regiment
-            64.0,  // Brigade
-            82.0,  // Division
-            100.0, // Corps
-            122.0, // Commander
-        ];
         let si = Self::side_index(side);
         let mut total = 0.0f32;
         for r in 0..12 {
             let alive = STANDARD_COUNTS[r].saturating_sub(self.dead_counts[si][r]) as f32;
-            total += alive * WEIGHTS[r];
+            total += alive * Self::piece_weight(r as u8);
         }
         total
     }
 
-    /// Anti-Draw-Collapse training & MCTS adjudication value:
+    /// Publicly deducible instant material + mine-clearing advantage in [-1, +1] for `perspective_slot`.
+    pub fn public_advantage_tanh(&self, perspective_slot: u8) -> f32 {
+        let my_side = if perspective_slot == 0 { self.player0_side } else { self.player1_side };
+        if my_side == Side::None {
+            return 0.0;
+        }
+        let enemy_side = my_side.opposite();
+        let mat_diff = self.public_material_score(my_side) - self.public_material_score(enemy_side);
+        let my_dead_mines = self.dead_counts[Self::side_index(my_side)][RANK_LANDMINE as usize] as f32;
+        let en_dead_mines = self.dead_counts[Self::side_index(enemy_side)][RANK_LANDMINE as usize] as f32;
+        let mine_bonus = (en_dead_mines - my_dead_mines) * 40.0;
+        ((mat_diff + mine_bonus) / 220.0).tanh()
+    }
+
+    /// Anti-Reward-Hacking training & MCTS adjudication value:
     /// - True decisive wins/losses (Flag capture, elimination, stalemate) -> exact +1.0 / -1.0.
-    /// - Truncated/draw games -> soft material & mine-clearing adjudication in [-0.70, +0.65]
-    ///   plus slight draw contempt (-0.06) so Value Head gets rich non-zero signal from Iteration 1
-    ///   and BOTH sides actively fight to capture big pieces, clear mines, and take the Flag!
+    /// - 3-fold repetition draw -> STRICT penalty (initiator -0.35, opponent -0.08), ZERO material cash-out!
+    ///   (Eliminates the "get ahead +1 piece then loop A<->B to cash out" reward-hacking exploit!)
+    /// - Passive no-capture limit draw -> NEVER positive (<= -0.05), mild negative gradient if behind.
+    /// - Hard-fought MaxTotalSteps truncation -> soft material + mine-clearing adjudication in [-0.68, +0.52].
     pub fn adjudicated_value(&self, perspective_slot: u8) -> f32 {
         match self.phase {
             GamePhase::Player0Win => if perspective_slot == 0 { 1.0 } else { -1.0 },
             GamePhase::Player1Win => if perspective_slot == 1 { 1.0 } else { -1.0 },
             GamePhase::Playing => 0.0,
-            GamePhase::Draw => {
-                let my_side = if perspective_slot == 0 { self.player0_side } else { self.player1_side };
-                if my_side == Side::None {
-                    return -0.06;
+            GamePhase::Draw => match self.draw_cause {
+                DrawCause::Repetition => {
+                    if self.draw_initiator == perspective_slot {
+                        -0.35
+                    } else {
+                        -0.08
+                    }
                 }
-                let enemy_side = my_side.opposite();
-                let mat_diff = self.public_material_score(my_side) - self.public_material_score(enemy_side);
-                let my_dead_mines = self.dead_counts[Self::side_index(my_side)][RANK_LANDMINE as usize] as f32;
-                let en_dead_mines = self.dead_counts[Self::side_index(enemy_side)][RANK_LANDMINE as usize] as f32;
-                let mine_bonus = (en_dead_mines - my_dead_mines) * 40.0;
-                let soft = 0.65 * ((mat_diff + mine_bonus) / 220.0).tanh();
-                (soft - 0.06).clamp(-0.72, 0.65)
-            }
+                DrawCause::NoCaptureLimit => {
+                    let adv = self.public_advantage_tanh(perspective_slot);
+                    // Leading side gets -0.05 (still worse than fighting to win!), losing side gets down to -0.45
+                    (0.20 * adv - 0.12).clamp(-0.45, -0.05)
+                }
+                DrawCause::MutualElimination => 0.0,
+                DrawCause::MaxTotalSteps | DrawCause::None => {
+                    let adv = self.public_advantage_tanh(perspective_slot);
+                    (0.60 * adv - 0.08).clamp(-0.68, 0.52)
+                }
+            },
         }
     }
 

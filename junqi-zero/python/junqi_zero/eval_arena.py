@@ -114,6 +114,13 @@ def build_mcts_runner(ckpt_path: str, backend_device: str) -> tuple[MctsRunner, 
 
 
 def _classify_draw(eng: _core.GameEngine, max_total_steps: int) -> str:
+    dc = getattr(eng, "draw_cause", 0)
+    if dc == 1:
+        return "rep"
+    if dc == 2:
+        return "no_cap"
+    if dc == 3:
+        return "step_cap"
     if eng.total_steps >= max_total_steps:
         return "step_cap"
     if eng.steps_since_capture >= 70:
