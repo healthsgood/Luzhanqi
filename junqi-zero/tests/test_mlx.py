@@ -188,3 +188,36 @@ def test_mlx_double_buffered_async_ismcts_parity() -> None:
         assert abs(sum(probs) - 1.0) < 1e-4
         assert -1.01 <= root_v <= 1.01
 
+
+def test_mlx_eval_arena_and_draw_breakdown(tmp_path: Path) -> None:
+    from junqi_zero.eval_arena import build_mcts_runner, pit_runners, resolve_arena_device
+
+    cfg = ModelConfig(arch="transformer", channels=64, num_blocks=2, num_heads=4)
+    m_a = MlxJunqiZeroNet(cfg)
+    m_b = MlxJunqiZeroNet(cfg)
+    mx.eval(m_a.parameters(), m_b.parameters())
+
+    ckpt_a = tmp_path / "a.pt"
+    ckpt_b = tmp_path / "b.pt"
+    save_mlx_as_pt(m_a, cfg, iteration=1, target=ckpt_a)
+    save_mlx_as_pt(m_b, cfg, iteration=2, target=ckpt_b)
+
+    assert resolve_arena_device("auto", str(ckpt_a), str(ckpt_b)) == "mlx"
+    runner_a, tag = build_mcts_runner(str(ckpt_a), "mlx")
+    runner_b, _ = build_mcts_runner(str(ckpt_b), "mlx")
+    assert "mlx" in tag
+
+    res = pit_runners(
+        runner_a,
+        runner_b,
+        pairs=2,
+        determinizations=1,
+        sims_per_det=2,
+        max_total_steps=80,
+        verbose=False,
+    )
+    assert int(res["finished"]) == 4
+    assert int(res["a_wins"] + res["b_wins"] + res["draws"]) == 4
+    assert int(res["draw_rep"] + res["draw_no_cap"] + res["draw_step_cap"]) == int(res["draws"])
+
+
