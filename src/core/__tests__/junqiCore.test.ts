@@ -49,6 +49,27 @@ describe('JunqiCore', () => {
     expect(pieceCount).toBe(50);
     expect(campPieceCount).toBe(0);
     expect(revealedCount).toBe(0);
+
+    // Verify exact 25 Red + 25 Blue pieces (including both Commanders and Corps!)
+    let redCount = 0;
+    let blueCount = 0;
+    let redCmd = 0;
+    let blueCmd = 0;
+    for (let i = 0; i < BoardGraph.NODE_COUNT; i++) {
+      const p = engine.getPieceAt(i);
+      if (!p) continue;
+      if (p.side === Side.Red) {
+        redCount++;
+        if (p.rank === PieceRank.Commander) redCmd++;
+      } else if (p.side === Side.Blue) {
+        blueCount++;
+        if (p.rank === PieceRank.Commander) blueCmd++;
+      }
+    }
+    expect(redCount).toBe(25);
+    expect(blueCount).toBe(25);
+    expect(redCmd).toBe(1);
+    expect(blueCmd).toBe(1);
   });
 
   it('BoardViewProjector_StrictlyHidesFaceDownSideAndRank', () => {
@@ -223,7 +244,8 @@ describe('JunqiCore', () => {
     engine.loadCustomBoard(
       [
         makePiece(1, Side.Red, PieceRank.Platoon, platoonNode),
-        makePiece(2, Side.Blue, PieceRank.Flag, flagNode)
+        makePiece(2, Side.Red, PieceRank.Bomb, BoardGraph.toIndex(0, 0)),
+        makePiece(3, Side.Blue, PieceRank.Flag, flagNode)
       ],
       PlayerSlot.Player0,
       Side.Red

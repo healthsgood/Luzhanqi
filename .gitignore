@@ -11,3 +11,13 @@ coverage/
 # Logs
 *.log
 npm-debug.log*
+
+# Junqi-Zero training artifacts (keep web repo lean; only export final compact ONNX models)
+junqi-zero/.venv/
+junqi-zero/target/
+junqi-zero/rust/target/
+junqi-zero/runs/
+junqi-zero/**/__pycache__/
+junqi-zero/**/*.so
+junqi-zero/**/*.pyd
+junqi-zero/*.egg-info/

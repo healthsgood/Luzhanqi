@@ -38,7 +38,7 @@ const STANDARD_DECK: ReadonlyArray<readonly [PieceRank, number]> = [
   [PieceRank.Engineer, 3],
   [PieceRank.Platoon, 3],
   [PieceRank.Company, 3],
-  [PieceRank.Battalion, 3],
+  [PieceRank.Battalion, 2],
   [PieceRank.Regiment, 2],
   [PieceRank.Brigade, 2],
   [PieceRank.Division, 2],
@@ -174,7 +174,7 @@ export class JunqiGameEngine {
   getSmallestAliveMovableRank(side: Side): PieceRank | null {
     let smallest: PieceRank | null = null;
     for (const p of this.board) {
-      if (!p || !p.isAlive || p.side !== side || !isMovableRank(p.rank)) continue;
+      if (!p || !p.isAlive || p.side !== side || !isMovableRank(p.rank) || p.rank === PieceRank.Bomb) continue;
       if (smallest === null || p.rank < smallest) smallest = p.rank;
     }
     return smallest;
