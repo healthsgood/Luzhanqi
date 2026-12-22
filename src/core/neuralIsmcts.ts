@@ -27,11 +27,14 @@ export type NeuralEvaluator = (
 
 export interface NeuralIsmctsOptions {
   determinizations?: number;
+  /** 0 = pure single-pass Transformer intuition (zero MCTS search!); >=1 = batched ISMCTS */
   simsPerDet?: number;
   cPuct?: number;
   temperature?: number;
   timeBudgetMs?: number;
   lastToNode?: number | null;
+  /** Optional recent move strings ("from->to") to gently dampen sterile 2-ply A<->B reversals in 0-search argmax */
+  recentMoves?: string[];
   rng?: () => number;
 }
 
@@ -261,12 +264,82 @@ export class NeuralIsmcts {
     }
 
     const detCount = Math.max(1, options.determinizations ?? 4);
-    const simsPerDet = Math.max(1, options.simsPerDet ?? 16);
+    const simsPerDet = Math.max(0, options.simsPerDet ?? 16);
     const cPuct = options.cPuct ?? 1.5;
     const temperature = options.temperature ?? 0;
     const timeBudgetMs = options.timeBudgetMs ?? 320;
     const lastToNode = options.lastToNode ?? null;
     const rng = options.rng ?? Math.random;
+
+    // Pure 0-search single-pass Transformer intuition mode (System 1: 1 forward pass, ~10ms!)
+    if (simsPerDet === 0) {
+      const spBuf = new Float32Array(NEURAL_SPATIAL_CHANNELS * NEURAL_NODES);
+      const glBuf = new Float32Array(NEURAL_GLOBAL_FEATURES);
+      encodeNeuralObservation(engine, lastToNode, spBuf, glBuf, 0, 0);
+      const evalOut = await evaluator(1, spBuf, glBuf);
+      const logits = evalOut.policyLogits;
+      const rawVal = evalOut.values[0];
+      const predictedEval = Math.max(-1, Math.min(1, Number.isFinite(rawVal) ? rawVal : 0));
+
+      // Gentle reversal dampening if the player's last move was B->A (prevents sterile A<->B argmax loops)
+      const penalizedIds = new Set<number>();
+      if (options.recentMoves && options.recentMoves.length > 0 && legal.length > 1) {
+        const tail = options.recentMoves.slice(-2);
+        for (const mv of tail) {
+          const parts = mv.split('->');
+          if (parts.length === 2) {
+            const pf = Number(parts[0]);
+            const pt = Number(parts[1]);
+            if (Number.isInteger(pf) && Number.isInteger(pt) && pf !== pt) {
+              penalizedIds.add(pt * NEURAL_NODES + pf);
+            }
+          }
+        }
+      }
+
+      const scores = new Float32Array(legal.length);
+      let maxScore = -Infinity;
+      let bestIdx = 0;
+      for (let i = 0; i < legal.length; i++) {
+        const id = actionToId(legal[i]);
+        let sc = logits[id];
+        if (!Number.isFinite(sc)) sc = -1e6;
+        if (penalizedIds.has(id)) sc -= 2.0;
+        scores[i] = sc;
+        if (sc > maxScore) {
+          maxScore = sc;
+          bestIdx = i;
+        }
+      }
+
+      let chosenIdx = bestIdx;
+      if (temperature > 0.05) {
+        const invT = 1 / temperature;
+        const probs = new Float32Array(legal.length);
+        let sum = 0;
+        for (let i = 0; i < legal.length; i++) {
+          const e = Math.exp(Math.max(-40, (scores[i] - maxScore) * invT));
+          probs[i] = e;
+          sum += e;
+        }
+        if (sum > 0 && Number.isFinite(sum)) {
+          let r = rng() * sum;
+          for (let i = 0; i < probs.length; i++) {
+            r -= probs[i];
+            if (r <= 0) {
+              chosenIdx = i;
+              break;
+            }
+          }
+        }
+      }
+
+      return {
+        action: legal[chosenIdx],
+        predictedEval,
+        simulationsRun: 0
+      };
+    }
 
     const trees: SingleDetTree[] = [];
     for (let d = 0; d < detCount; d++) {

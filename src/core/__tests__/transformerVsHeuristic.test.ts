@@ -100,7 +100,7 @@ describe('Transformer vs Heuristic 3-Tier Arena', () => {
       const summary = await runTransformerVsHeuristicMatch(mockEval, tier, {
         games: 2,
         determinizations: 1,
-        simsPerDet: 2,
+        simsPerDet: 0,
         maxPlies: 120
       });
       expect(summary.games).toBe(2);
@@ -117,8 +117,8 @@ describe('Transformer vs Heuristic 3-Tier Arena', () => {
       expect(onnxModelPath && fs.existsSync(onnxModelPath), `ONNX model not found: ${onnxModelPath}`).toBe(true);
 
       const games = Math.max(2, Number(process.env.ARENA_GAMES ?? '100'));
-      const dets = Math.max(1, Number(process.env.ARENA_DETS ?? '2'));
-      const sims = Math.max(1, Number(process.env.ARENA_SIMS ?? '8'));
+      const dets = Math.max(1, Number(process.env.ARENA_DETS ?? '1'));
+      const sims = Math.max(0, Number(process.env.ARENA_SIMS ?? '0'));
       const tierEnv = (process.env.ARENA_TIER ?? 'all').toLowerCase();
       const tiers: HeuristicTierId[] =
         tierEnv === 'all'
@@ -129,8 +129,9 @@ describe('Transformer vs Heuristic 3-Tier Arena', () => {
       expect(tiers.length).toBeGreaterThan(0);
 
       const { evaluator, isFp16, dispose } = await createNodeOnnxEvaluator(onnxModelPath!);
+      const modeTag = sims === 0 ? 'PURE 0-SEARCH INTUITION' : `${dets} det x ${sims} sims ISMCTS`;
       console.log(
-        `\n[Arena] Loaded ${onnxModelPath} (${isFp16 ? 'FP16' : 'FP32'}) | ${games} paired games/tier | ${dets} det x ${sims} sims`
+        `\n[Arena] Loaded ${onnxModelPath} (${isFp16 ? 'FP16' : 'FP32'}) | ${games} paired games/tier | ${modeTag}`
       );
 
       const summaries: ArenaMatchSummary[] = [];

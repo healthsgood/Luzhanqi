@@ -82,8 +82,8 @@ export async function runTransformerVsHeuristicMatch(
 ): Promise<ArenaMatchSummary> {
   const preset = getHeuristicTierPreset(tierId);
   const totalGames = Math.max(2, options.games ?? 100);
-  const determinizations = Math.max(1, options.determinizations ?? 2);
-  const simsPerDet = Math.max(1, options.simsPerDet ?? 8);
+  const determinizations = Math.max(1, options.determinizations ?? 1);
+  const simsPerDet = Math.max(0, options.simsPerDet ?? 0);
   const cPuct = options.cPuct ?? 1.5;
   const maxPlies = options.maxPlies ?? 400;
   const seedBase = options.seedBase ?? 202600;
@@ -130,6 +130,7 @@ export async function runTransformerVsHeuristicMatch(
     engine.startNewRandomGame(dealSeed);
 
     const heuristicRecent: string[] = [];
+    const transformerRecent: string[] = [];
     let lastFocusNode: number | null = null;
     let plies = 0;
 
@@ -142,12 +143,17 @@ export async function runTransformerVsHeuristicMatch(
           determinizations,
           simsPerDet,
           cPuct,
-          temperature: plies < 6 ? 0.35 : 0.0,
+          temperature: plies < 4 ? 0.25 : 0.0,
           timeBudgetMs: 10_000,
           lastToNode: lastFocusNode,
+          recentMoves: transformerRecent,
           rng
         });
         if (!res.action) break;
+        if (res.action.type === ActionType.Move) {
+          transformerRecent.push(`${res.action.fromNode}->${res.action.toNode}`);
+          if (transformerRecent.length > 6) transformerRecent.shift();
+        }
         const evt = engine.tryExecuteAction(res.action);
         if (!evt) break;
         lastFocusNode = evt.toNode;

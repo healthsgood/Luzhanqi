@@ -137,16 +137,16 @@ self.onmessage = async (event: MessageEvent<AIWorkerRequest>) => {
 
     if (onnxEvaluator.isLoaded) {
       try {
+        // Pure 0-search Transformer intuition (1 forward pass, ~10ms, zero MCTS!)
         const res = await neuralMcts.chooseActionWithEval(
           engine,
           (b, sp, gl) => onnxEvaluator.evaluate(b, sp, gl),
           {
-            determinizations: 4,
-            simsPerDet: 16,
-            cPuct: 1.5,
-            temperature: engine.stats.totalSteps < 6 ? 0.35 : 0.0,
-            timeBudgetMs: 360,
-            lastToNode: lastFocusNode
+            determinizations: 1,
+            simsPerDet: 0,
+            temperature: engine.stats.totalSteps < 4 ? 0.25 : 0.0,
+            lastToNode: lastFocusNode,
+            recentMoves
           }
         );
         const response: AIWorkerResponse = {
