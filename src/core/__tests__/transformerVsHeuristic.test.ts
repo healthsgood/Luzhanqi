@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { DrawRule } from '../enums';
 import {
   ArenaMatchSummary,
   HeuristicTierId,
@@ -129,6 +130,13 @@ describe('Transformer vs Heuristic 3-Tier Arena', () => {
       const sims = Math.max(0, Number(process.env.ARENA_SIMS ?? '0'));
       const classicDets = Math.max(1, Number(process.env.ARENA_CLASSIC_DETS ?? '2'));
       const classicSims = Math.max(1, Number(process.env.ARENA_CLASSIC_SIMS ?? '12'));
+      const drawRuleEnv = (process.env.ARENA_DRAW_RULE ?? '70').toLowerCase();
+      const isUnlimited = drawRuleEnv === 'unlimited' || drawRuleEnv === 'none' || drawRuleEnv === 'off';
+      const maxPlies = Math.max(100, Number(process.env.ARENA_MAX_PLIES ?? (isUnlimited ? '1000' : '400')));
+      const rulesOverride = {
+        drawRule: isUnlimited ? DrawRule.Unlimited : DrawRule.NoCapture70Steps,
+        maxTotalStepsDrawLimit: maxPlies
+      };
       const tierEnv = (process.env.ARENA_TIER ?? 'all').toLowerCase();
       const tiers: HeuristicTierId[] =
         tierEnv === 'all'
@@ -140,8 +148,9 @@ describe('Transformer vs Heuristic 3-Tier Arena', () => {
 
       const { evaluator, isFp16, dispose } = await createNodeOnnxEvaluator(onnxModelPath!);
       const modeTag = sims === 0 ? 'PURE 0-SEARCH INTUITION' : `${dets} det x ${sims} sims ISMCTS`;
+      const ruleTag = isUnlimited ? `Unlimited (max=${maxPlies})` : `70-step (max=${maxPlies})`;
       console.log(
-        `\n[Arena] Loaded ${onnxModelPath} (${isFp16 ? 'FP16' : 'FP32'}) | ${games} paired games/tier | ${modeTag} | classic_mcts=${classicDets} det x ${classicSims} sims`
+        `\n[Arena] Loaded ${onnxModelPath} (${isFp16 ? 'FP16' : 'FP32'}) | ${games} paired games/tier | ${modeTag} | rule=${ruleTag} | classic_mcts=${classicDets} det x ${classicSims} sims`
       );
 
       const summaries: ArenaMatchSummary[] = [];
@@ -153,6 +162,8 @@ describe('Transformer vs Heuristic 3-Tier Arena', () => {
             simsPerDet: sims,
             classicDets,
             classicSims,
+            maxPlies,
+            rules: rulesOverride,
             onProgress: (done, total, cur) => {
               console.log(
                 `  [${cur.tierLabel}] ${done}/${total} -> TF W=${cur.transformerWins} L=${cur.heuristicWins} ` +
