@@ -111,6 +111,8 @@ impl PyGameEngine {
     #[getter]
     fn phase(&self) -> u8 { self.state.phase as u8 }
     #[getter]
+    fn win_cause(&self) -> u8 { self.state.win_cause as u8 }
+    #[getter]
     fn draw_cause(&self) -> u8 { self.state.draw_cause as u8 }
     #[getter]
     fn is_over(&self) -> bool { self.state.phase != GamePhase::Playing }
@@ -279,7 +281,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 mod tests {
     use super::*;
     use rand::Rng;
-    use crate::engine::{DrawCause, Piece, Side, RANK_ENGINEER, RANK_FLAG, RANK_LANDMINE};
+    use crate::engine::{DrawCause, Piece, Side, WinCause, RANK_ENGINEER, RANK_FLAG, RANK_LANDMINE};
     use crate::graph::BoardGraph;
 
     #[test]
@@ -378,6 +380,7 @@ mod tests {
             player0_side: Side::Red,
             player1_side: Side::Blue,
             phase: GamePhase::Playing,
+            win_cause: WinCause::None,
             draw_cause: DrawCause::None,
             draw_initiator: 255,
             total_steps: 20,
@@ -399,6 +402,15 @@ mod tests {
         st.board[blu_node] = Some(Piece { side: Side::Blue, rank: 4, is_revealed: true });
         st.occupied_mask = (1u64 << eng_node) | (1u64 << flag_node) | (1u64 << blu_node);
 
+        // Verify flag capture sets WinCause::FlagCaptured
+        let mut st_win = st.clone();
+        let eng_node = BoardGraph::to_index(11, 0);
+        let flag_node = BoardGraph::to_index(11, 1);
+        let flag_act = (eng_node * NODE_COUNT + flag_node) as u16;
+        assert!(st_win.apply_action(flag_act));
+        assert_eq!(st_win.phase, GamePhase::Player0Win);
+        assert_eq!(st_win.win_cause, WinCause::FlagCaptured);
+
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(123);
         let mut mcts = BatchedIsmcts::new(&[st], 1, 1.5, &mut rng);
         let zero_logits = vec![0.0f32; ACTION_SPACE];
@@ -412,7 +424,6 @@ mod tests {
         }
         let pols = mcts.collect_policies();
         let (acts, probs, root_v) = &pols[0];
-        let flag_act = (eng_node * NODE_COUNT + flag_node) as u16;
         let flag_idx = acts.iter().position(|&a| a == flag_act).expect("flag capture must be legal");
         let max_prob = probs.iter().cloned().fold(0.0f32, f32::max);
         assert_eq!(probs[flag_idx], max_prob, "MCTS must strongly prefer winning Flag capture!");
@@ -430,6 +441,7 @@ mod tests {
             player0_side: Side::Red,
             player1_side: Side::Blue,
             phase: GamePhase::Playing,
+            win_cause: WinCause::None,
             draw_cause: DrawCause::None,
             draw_initiator: 255,
             total_steps: 20,
@@ -482,6 +494,7 @@ mod tests {
             player0_side: Side::Red,
             player1_side: Side::Blue,
             phase: GamePhase::Draw,
+            win_cause: WinCause::None,
             draw_cause: DrawCause::MaxTotalSteps,
             draw_initiator: 255,
             total_steps: 200,

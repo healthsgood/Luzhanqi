@@ -181,6 +181,10 @@ export function determinizeEngineFair(engine: JunqiGameEngine, rng: () => number
     }
   }
 
+  // Canonical sort before shuffling so the determinized world is strictly invariant
+  // to the original hidden-piece permutation (zero information leakage even via RNG order!)
+  hiddenPool.sort((a, b) => a.side - b.side || a.rank - b.rank || a.id - b.id);
+
   // Fisher-Yates shuffle of hidden pool
   for (let i = hiddenPool.length - 1; i > 0; i--) {
     const j = Math.floor(rng() * (i + 1));

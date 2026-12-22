@@ -229,6 +229,53 @@ export class JunqiAI {
   }
 
   /**
+   * Fast, deterministic, strictly zero-cheating Stage-1 heuristic evaluation for Classic ISMCTS.
+   * Reuses the exact same belief-state intel & combat scoring without RNG jitter or nested lookahead.
+   */
+  evaluateForMcts(
+    engine: JunqiGameEngine,
+    brain: AIBrainState,
+    lastFocusNode: number | null = null,
+    recentMoves: ReadonlyArray<string> = []
+  ): { actions: MoveAction[]; scores: Float32Array; normalizedEval: number } {
+    const legal = engine.getLegalActionsForCurrentTurn();
+    if (legal.length === 0) {
+      return { actions: [], scores: new Float32Array(0), normalizedEval: -1 };
+    }
+    const cleanBrain = sanitizeAIBrain(brain);
+    const params = deriveSearchParams(cleanBrain.skill);
+    const mySide = engine.getSideForPlayer(engine.currentTurn);
+    const enemySide = oppositeSide(mySide);
+    const intel = this.collectBeliefIntel(engine, mySide, enemySide);
+    const recentSet = new Set(recentMoves);
+    const baselineThreat =
+      mySide !== Side.None
+        ? this.scanImmediateEnemyThreats(engine, mySide, enemySide, intel.myAliveMovable, intel.enemyAliveMovable)
+        : { fatalLoss: false, worstLoss: 0, bestReply: null };
+    const fatalBlockNodes = new Set<number>();
+    const deterministicRng = () => 0.5;
+
+    const scores = new Float32Array(legal.length);
+    for (let i = 0; i < legal.length; i++) {
+      scores[i] = this.evaluateAction(
+        engine,
+        legal[i],
+        cleanBrain,
+        params,
+        mySide,
+        enemySide,
+        intel,
+        recentSet,
+        lastFocusNode,
+        baselineThreat,
+        fatalBlockNodes,
+        deterministicRng
+      ).orderScore;
+    }
+    return { actions: legal, scores, normalizedEval: intel.normalizedEval };
+  }
+
+  /**
    * Fair card-counting belief state: NEVER inspects any individual hidden node's side or rank.
    * Only aggregates global alive totals (which any player can compute from Standard Deck minus captured pieces).
    */

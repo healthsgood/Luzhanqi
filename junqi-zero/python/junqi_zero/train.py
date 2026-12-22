@@ -206,6 +206,13 @@ class RollingSelfPlayPool:
         p0_wins = 0
         p1_wins = 0
         draws = 0
+        win_flag = 0
+        win_no_mov = 0
+        win_stale = 0
+        draw_rep = 0
+        draw_no_cap = 0
+        draw_step_cap = 0
+        draw_mutual = 0
         completed_steps_sum = 0
         abs_z_sum = 0.0
 
@@ -273,6 +280,25 @@ class RollingSelfPlayPool:
                     else:
                         draws += 1
 
+                    if eng.phase in (1, 2):
+                        wc = getattr(eng, "win_cause", 0)
+                        if wc == 1:
+                            win_flag += 1
+                        elif wc == 2:
+                            win_no_mov += 1
+                        elif wc == 3:
+                            win_stale += 1
+                    else:
+                        dc = getattr(eng, "draw_cause", 0)
+                        if dc == 1:
+                            draw_rep += 1
+                        elif dc == 2:
+                            draw_no_cap += 1
+                        elif dc == 3:
+                            draw_step_cap += 1
+                        elif dc == 4:
+                            draw_mutual += 1
+
                     for t_slot, s_a, g_a, a_s, p_s in self.histories[idx]:
                         z = float(eng.adjudicated_value(t_slot))
                         abs_z_sum += abs(z)
@@ -288,6 +314,13 @@ class RollingSelfPlayPool:
             "p0_wins": float(p0_wins),
             "p1_wins": float(p1_wins),
             "draws": float(draws),
+            "win_flag": float(win_flag),
+            "win_no_mov": float(win_no_mov),
+            "win_stale": float(win_stale),
+            "draw_rep": float(draw_rep),
+            "draw_no_cap": float(draw_no_cap),
+            "draw_step_cap": float(draw_step_cap),
+            "draw_mutual": float(draw_mutual),
             "avg_abs_z": abs_z_sum / max(1, len(samples)),
         }
         return samples, stats
@@ -441,7 +474,9 @@ def train_loop(cfg: TrainConfig) -> Path:
 
         print(
             f"[Iter {it:04d}/{total_target_iters:04d}] selfplay={sp_sec:.2f}s ({int(sp_stats['samples'])} pos, "
-            f"avg_len={sp_stats['avg_steps']:.1f}, W/L/D={int(sp_stats['p0_wins'])}/{int(sp_stats['p1_wins'])}/{int(sp_stats['draws'])}, "
+            f"avg_len={sp_stats['avg_steps']:.1f}, W/L/D={int(sp_stats['p0_wins'])}/{int(sp_stats['p1_wins'])}/{int(sp_stats['draws'])} "
+            f"Win[f={int(sp_stats['win_flag'])},nm={int(sp_stats['win_no_mov'])},st={int(sp_stats['win_stale'])}] "
+            f"Draw[r={int(sp_stats['draw_rep'])},nc={int(sp_stats['draw_no_cap'])},sc={int(sp_stats['draw_step_cap'])},m={int(sp_stats['draw_mutual'])}], "
             f"|z|={sp_stats['avg_abs_z']:.2f}) | train={tr_sec:.2f}s | lr={cur_lr:.2e} | "
             f"pol={avg_pl:.4f} val={avg_vl:.4f} | buf={len(replay)} | {games_per_h:.0f} games/h"
         )

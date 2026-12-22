@@ -1,16 +1,18 @@
 import { AIBrainState, createInitialAIBrain } from './aiBrain';
-import { ActionType, DrawRule, GamePhase, PlayerSlot } from './enums';
+import { ClassicIsmcts } from './classicIsmcts';
+import { ActionType, DrawRule, EndReason, GamePhase, PlayerSlot } from './enums';
 import { JunqiAI } from './junqiAI';
 import { JunqiGameEngine } from './junqiEngine';
 import { NeuralEvaluator, NeuralIsmcts } from './neuralIsmcts';
 import { GameRulesConfig } from './types';
 
-export type HeuristicTierId = 'beginner' | 'intermediate' | 'peak';
+export type HeuristicTierId = 'beginner' | 'intermediate' | 'peak' | 'classic_mcts';
 
 export interface HeuristicTierPreset {
   id: HeuristicTierId;
   label: string;
   brain: AIBrainState;
+  isClassicMcts?: boolean;
 }
 
 export function getHeuristicTierPreset(id: HeuristicTierId): HeuristicTierPreset {
@@ -33,6 +35,13 @@ export function getHeuristicTierPreset(id: HeuristicTierId): HeuristicTierPreset
         label: '最顶尖 (Lv.10, skill=1.00)',
         brain: { ...createInitialAIBrain(), skill: 1.0 }
       };
+    case 'classic_mcts':
+      return {
+        id: 'classic_mcts',
+        label: '纯传统MCTS (无Transformer)',
+        brain: { ...createInitialAIBrain(), skill: 1.0 },
+        isClassicMcts: true
+      };
   }
 }
 
@@ -41,6 +50,9 @@ export interface ArenaMatchOptions {
   games?: number;
   determinizations?: number;
   simsPerDet?: number;
+  /** Optional search budget for the `classic_mcts` opponent tier */
+  classicDets?: number;
+  classicSims?: number;
   cPuct?: number;
   maxPlies?: number;
   rules?: Partial<GameRulesConfig>;
@@ -55,6 +67,12 @@ export interface ArenaMatchSummary {
   transformerWins: number;
   heuristicWins: number;
   draws: number;
+  winFlag: number;
+  winNoMovable: number;
+  winStalemate: number;
+  drawNoCapture70: number;
+  drawStepCap: number;
+  drawMutual: number;
   transformerScorePct: number;
   eloDiff: number;
   avgPlies: number;
@@ -93,12 +111,21 @@ export async function runTransformerVsHeuristicMatch(
     ...options.rules
   };
 
+  const classicDets = Math.max(1, options.classicDets ?? 2);
+  const classicSims = Math.max(1, options.classicSims ?? 12);
   const heuristicAI = new JunqiAI();
+  const classicMcts = new ClassicIsmcts();
   const neuralMcts = new NeuralIsmcts();
 
   let transformerWins = 0;
   let heuristicWins = 0;
   let draws = 0;
+  let winFlag = 0;
+  let winNoMovable = 0;
+  let winStalemate = 0;
+  let drawNoCapture70 = 0;
+  let drawStepCap = 0;
+  let drawMutual = 0;
   let totalPlies = 0;
   const startMs = performance.now();
 
@@ -113,6 +140,12 @@ export async function runTransformerVsHeuristicMatch(
       transformerWins,
       heuristicWins,
       draws,
+      winFlag,
+      winNoMovable,
+      winStalemate,
+      drawNoCapture70,
+      drawStepCap,
+      drawMutual,
       transformerScorePct: score * 100,
       eloDiff,
       avgPlies: done > 0 ? totalPlies / done : 0,
@@ -158,12 +191,21 @@ export async function runTransformerVsHeuristicMatch(
         if (!evt) break;
         lastFocusNode = evt.toNode;
       } else {
-        const res = heuristicAI.chooseActionWithEval(engine, {
-          brain: preset.brain,
-          recentMoves: heuristicRecent,
-          lastFocusNode,
-          rng
-        });
+        const res = preset.isClassicMcts
+          ? classicMcts.chooseActionWithEval(engine, {
+              determinizations: classicDets,
+              simsPerDet: classicSims,
+              brain: preset.brain,
+              recentMoves: heuristicRecent,
+              lastFocusNode,
+              rng
+            })
+          : heuristicAI.chooseActionWithEval(engine, {
+              brain: preset.brain,
+              recentMoves: heuristicRecent,
+              lastFocusNode,
+              rng
+            });
         if (!res.action) break;
         if (res.action.type === ActionType.Move) {
           heuristicRecent.push(`${res.action.fromNode}->${res.action.toNode}`);
@@ -177,14 +219,19 @@ export async function runTransformerVsHeuristicMatch(
     }
 
     totalPlies += plies;
-    if (engine.phase === GamePhase.Player0Win) {
-      if (transformerIsP0) transformerWins++;
+    if (engine.phase === GamePhase.Player0Win || engine.phase === GamePhase.Player1Win) {
+      const p0Won = engine.phase === GamePhase.Player0Win;
+      if (p0Won === transformerIsP0) transformerWins++;
       else heuristicWins++;
-    } else if (engine.phase === GamePhase.Player1Win) {
-      if (transformerIsP0) heuristicWins++;
-      else transformerWins++;
+
+      if (engine.endReason === EndReason.FlagCaptured) winFlag++;
+      else if (engine.endReason === EndReason.AllMovablePiecesEliminated) winNoMovable++;
+      else if (engine.endReason === EndReason.StalemateNoMoves) winStalemate++;
     } else {
       draws++;
+      if (engine.endReason === EndReason.DrawNoCapture70) drawNoCapture70++;
+      else if (engine.endReason === EndReason.AllMovablePiecesEliminated) drawMutual++;
+      else drawStepCap++;
     }
 
     if (options.onProgress && ((g + 1) % 10 === 0 || g + 1 === totalGames)) {

@@ -15,7 +15,7 @@ import {
 } from '../neuralEncoder';
 import { NeuralEvaluator } from '../neuralIsmcts';
 
-const ALL_TIERS: HeuristicTierId[] = ['beginner', 'intermediate', 'peak'];
+const ALL_TIERS: HeuristicTierId[] = ['beginner', 'intermediate', 'peak', 'classic_mcts'];
 
 async function createNodeOnnxEvaluator(modelPath: string): Promise<{
   evaluator: NeuralEvaluator;
@@ -76,13 +76,15 @@ function formatScorecard(modelPath: string, results: ArenaMatchSummary[]): strin
     '',
     `================ Transformer vs 传统算法 对战成绩单 ================`,
     `模型: ${modelPath}`,
-    `| 对手档位                 | 总局数 | Transformer胜 | 传统算法胜 | 和棋 | 得分率  | 估算 ELO 差 | 平均步数 | 耗时    |`,
-    `| :----------------------- | -----: | ------------: | ---------: | ---: | ------: | ----------: | -------: | ------: |`
+    `| 对手档位                 | 总局数 | TF胜 | 对手胜 | 胜因[旗/无动/困] | 和棋 | 和因[70/上限/双灭] | 得分率  | ELO差  | 均步  | 耗时   |`,
+    `| :----------------------- | -----: | ---: | -----: | :--------------- | ---: | :----------------- | ------: | -----: | ----: | -----: |`
   ];
   for (const r of results) {
     const elo = `${r.eloDiff >= 0 ? '+' : ''}${r.eloDiff.toFixed(1)}`;
+    const wc = `${r.winFlag}/${r.winNoMovable}/${r.winStalemate}`;
+    const dc = `${r.drawNoCapture70}/${r.drawStepCap}/${r.drawMutual}`;
     lines.push(
-      `| ${r.tierLabel.padEnd(24)} | ${String(r.games).padStart(6)} | ${String(r.transformerWins).padStart(13)} | ${String(r.heuristicWins).padStart(10)} | ${String(r.draws).padStart(4)} | ${r.transformerScorePct.toFixed(1).padStart(6)}% | ${elo.padStart(11)} | ${r.avgPlies.toFixed(1).padStart(8)} | ${r.elapsedSec.toFixed(1).padStart(6)}s |`
+      `| ${r.tierLabel.padEnd(24)} | ${String(r.games).padStart(6)} | ${String(r.transformerWins).padStart(4)} | ${String(r.heuristicWins).padStart(6)} | ${wc.padEnd(16)} | ${String(r.draws).padStart(4)} | ${dc.padEnd(18)} | ${r.transformerScorePct.toFixed(1).padStart(6)}% | ${elo.padStart(6)} | ${r.avgPlies.toFixed(1).padStart(5)} | ${r.elapsedSec.toFixed(1).padStart(5)}s |`
     );
   }
   lines.push(`====================================================================`, '');
@@ -101,10 +103,16 @@ describe('Transformer vs Heuristic 3-Tier Arena', () => {
         games: 2,
         determinizations: 1,
         simsPerDet: 0,
+        classicDets: 1,
+        classicSims: 4,
         maxPlies: 120
       });
       expect(summary.games).toBe(2);
       expect(summary.transformerWins + summary.heuristicWins + summary.draws).toBe(2);
+      expect(summary.winFlag + summary.winNoMovable + summary.winStalemate).toBe(
+        summary.transformerWins + summary.heuristicWins
+      );
+      expect(summary.drawNoCapture70 + summary.drawStepCap + summary.drawMutual).toBe(summary.draws);
     }
   });
 
@@ -119,19 +127,21 @@ describe('Transformer vs Heuristic 3-Tier Arena', () => {
       const games = Math.max(2, Number(process.env.ARENA_GAMES ?? '100'));
       const dets = Math.max(1, Number(process.env.ARENA_DETS ?? '1'));
       const sims = Math.max(0, Number(process.env.ARENA_SIMS ?? '0'));
+      const classicDets = Math.max(1, Number(process.env.ARENA_CLASSIC_DETS ?? '2'));
+      const classicSims = Math.max(1, Number(process.env.ARENA_CLASSIC_SIMS ?? '12'));
       const tierEnv = (process.env.ARENA_TIER ?? 'all').toLowerCase();
       const tiers: HeuristicTierId[] =
         tierEnv === 'all'
           ? ALL_TIERS
           : (tierEnv.split(',').filter((t): t is HeuristicTierId =>
-              t === 'beginner' || t === 'intermediate' || t === 'peak'
+              t === 'beginner' || t === 'intermediate' || t === 'peak' || t === 'classic_mcts'
             ));
       expect(tiers.length).toBeGreaterThan(0);
 
       const { evaluator, isFp16, dispose } = await createNodeOnnxEvaluator(onnxModelPath!);
       const modeTag = sims === 0 ? 'PURE 0-SEARCH INTUITION' : `${dets} det x ${sims} sims ISMCTS`;
       console.log(
-        `\n[Arena] Loaded ${onnxModelPath} (${isFp16 ? 'FP16' : 'FP32'}) | ${games} paired games/tier | ${modeTag}`
+        `\n[Arena] Loaded ${onnxModelPath} (${isFp16 ? 'FP16' : 'FP32'}) | ${games} paired games/tier | ${modeTag} | classic_mcts=${classicDets} det x ${classicSims} sims`
       );
 
       const summaries: ArenaMatchSummary[] = [];
@@ -141,9 +151,14 @@ describe('Transformer vs Heuristic 3-Tier Arena', () => {
             games,
             determinizations: dets,
             simsPerDet: sims,
+            classicDets,
+            classicSims,
             onProgress: (done, total, cur) => {
               console.log(
-                `  [${cur.tierLabel}] ${done}/${total} -> Transformer W=${cur.transformerWins} L=${cur.heuristicWins} D=${cur.draws} (${cur.transformerScorePct.toFixed(1)}%, ${cur.elapsedSec.toFixed(1)}s)`
+                `  [${cur.tierLabel}] ${done}/${total} -> TF W=${cur.transformerWins} L=${cur.heuristicWins} ` +
+                  `[旗=${cur.winFlag}/无动=${cur.winNoMovable}/困=${cur.winStalemate}] ` +
+                  `D=${cur.draws} [70=${cur.drawNoCapture70}/上限=${cur.drawStepCap}/双灭=${cur.drawMutual}] ` +
+                  `(${cur.transformerScorePct.toFixed(1)}%, ${cur.elapsedSec.toFixed(1)}s)`
               );
             }
           });

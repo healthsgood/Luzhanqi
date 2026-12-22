@@ -11,6 +11,7 @@ import {
   PlayerSlot,
   Side
 } from '../enums';
+import { ClassicIsmcts } from '../classicIsmcts';
 import { JunqiAI } from '../junqiAI';
 import { JunqiGameEngine } from '../junqiEngine';
 import {
@@ -521,5 +522,65 @@ describe('JunqiAI Deep Audit & Verification', () => {
     expect(res2.action).not.toBeNull();
     expect(res2.action!.toNode).not.toBe(flagNode);
     expect(engOnlyEngine.canExecuteAction(res2.action!)).toBe(true);
+  });
+
+  it('ClassicIsmcts_IsStrictlyZeroCheatingAndCapturesExposedFlag', () => {
+    const classic = new ClassicIsmcts();
+    const eng = new JunqiGameEngine();
+    eng.startNewRandomGame(777);
+    for (const node of [0, 5, 10, 55, 59]) {
+      eng.tryExecuteAction(flipAction(node));
+    }
+    const permuted = new JunqiGameEngine(eng.rules, eng.graph);
+    const snap = eng.exportSnapshot();
+    const hiddenSlots: number[] = [];
+    const hiddenPieces: Piece[] = [];
+    for (let i = 0; i < snap.board.length; i++) {
+      const p = snap.board[i];
+      if (p && p.isAlive && !p.isRevealed) {
+        hiddenSlots.push(i);
+        hiddenPieces.push({ ...p });
+      }
+    }
+    hiddenPieces.reverse();
+    const nextBoard = snap.board.slice();
+    for (let k = 0; k < hiddenSlots.length; k++) {
+      nextBoard[hiddenSlots[k]] = { ...hiddenPieces[k], nodeIndex: hiddenSlots[k] };
+    }
+    permuted.importSnapshot({ ...snap, board: nextBoard });
+
+    const r1 = classic.chooseActionWithEval(eng, {
+      determinizations: 2,
+      simsPerDet: 8,
+      rng: makeRng(12345)
+    });
+    const r2 = classic.chooseActionWithEval(permuted, {
+      determinizations: 2,
+      simsPerDet: 8,
+      rng: makeRng(12345)
+    });
+    expect(r1.action).toEqual(r2.action);
+    expect(r1.predictedEval).toBeCloseTo(r2.predictedEval, 6);
+
+    const flagEng = new JunqiGameEngine({ flagCaptureRule: CaptureSpecialRule.EngineerOnly });
+    const flagNode = BoardGraph.toIndex(11, 1);
+    flagEng.loadCustomBoard(
+      [
+        makePiece(1, Side.Red, PieceRank.Engineer, BoardGraph.toIndex(11, 0), true),
+        makePiece(2, Side.Blue, PieceRank.Flag, flagNode, true),
+        makePiece(3, Side.Blue, PieceRank.Platoon, BoardGraph.toIndex(0, 0), true)
+      ],
+      PlayerSlot.Player0,
+      Side.Red
+    );
+    const flagRes = classic.chooseActionWithEval(flagEng, {
+      determinizations: 2,
+      simsPerDet: 8,
+      rng: makeRng(99)
+    });
+    expect(flagRes.action?.type).toBe(ActionType.Move);
+    if (flagRes.action?.type === ActionType.Move) {
+      expect(flagRes.action.toNode).toBe(flagNode);
+    }
   });
 });

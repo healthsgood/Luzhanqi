@@ -188,6 +188,17 @@ def build_mcts_runner(ckpt_path: str, backend_device: str) -> tuple[MctsRunner, 
     return _run_pt, tag
 
 
+def _classify_win(eng: _core.GameEngine) -> str:
+    wc = getattr(eng, "win_cause", 0)
+    if wc == 1:
+        return "flag"
+    if wc == 2:
+        return "no_mov"
+    if wc == 3:
+        return "stale"
+    return "other"
+
+
 def _classify_draw(eng: _core.GameEngine, max_total_steps: int) -> str:
     dc = getattr(eng, "draw_cause", 0)
     if dc == 1:
@@ -196,6 +207,8 @@ def _classify_draw(eng: _core.GameEngine, max_total_steps: int) -> str:
         return "no_cap"
     if dc == 3:
         return "step_cap"
+    if dc == 4:
+        return "mutual"
     if eng.total_steps >= max_total_steps:
         return "step_cap"
     if eng.steps_since_capture >= 70:
@@ -211,9 +224,13 @@ def _tally_results(
     a_wins = 0
     b_wins = 0
     draws = 0
+    win_flag = 0
+    win_no_mov = 0
+    win_stale = 0
     draw_rep = 0
     draw_no_cap = 0
     draw_step_cap = 0
+    draw_mutual = 0
     a_adj_sum = 0.0
     finished = 0
 
@@ -223,16 +240,18 @@ def _tally_results(
         finished += 1
         a_slot = 0 if a_is_p0[i] else 1
         a_adj_sum += float(eng.adjudicated_value(a_slot))
-        if eng.phase == 1:
-            if a_is_p0[i]:
+        if eng.phase in (1, 2):
+            if (eng.phase == 1) == a_is_p0[i]:
                 a_wins += 1
             else:
                 b_wins += 1
-        elif eng.phase == 2:
-            if a_is_p0[i]:
-                b_wins += 1
-            else:
-                a_wins += 1
+            wc = _classify_win(eng)
+            if wc == "flag":
+                win_flag += 1
+            elif wc == "no_mov":
+                win_no_mov += 1
+            elif wc == "stale":
+                win_stale += 1
         else:
             draws += 1
             reason = _classify_draw(eng, max_total_steps)
@@ -240,6 +259,8 @@ def _tally_results(
                 draw_step_cap += 1
             elif reason == "no_cap":
                 draw_no_cap += 1
+            elif reason == "mutual":
+                draw_mutual += 1
             else:
                 draw_rep += 1
 
@@ -252,9 +273,13 @@ def _tally_results(
         "a_wins": float(a_wins),
         "b_wins": float(b_wins),
         "draws": float(draws),
+        "win_flag": float(win_flag),
+        "win_no_mov": float(win_no_mov),
+        "win_stale": float(win_stale),
         "draw_rep": float(draw_rep),
         "draw_no_cap": float(draw_no_cap),
         "draw_step_cap": float(draw_step_cap),
+        "draw_mutual": float(draw_mutual),
         "a_score": score,
         "a_adj_val": a_adj_sum / total,
         "elo_diff": elo_diff,
@@ -267,11 +292,20 @@ def pit_runners(
     pairs: int = 20,
     determinizations: int = 4,
     sims_per_det: int = 32,
+    cand_dets: int | None = None,
+    cand_sims: int | None = None,
+    base_dets: int | None = None,
+    base_sims: int | None = None,
     seed: int = 9999,
     max_total_steps: int = 400,
     verbose: bool = True,
 ) -> dict[str, float]:
     """Plays `pairs * 2` paired games (each deal played twice with swapped seats)."""
+    eff_a_dets = determinizations if cand_dets is None else cand_dets
+    eff_a_sims = sims_per_det if cand_sims is None else cand_sims
+    eff_b_dets = determinizations if base_dets is None else base_dets
+    eff_b_sims = sims_per_det if base_sims is None else base_sims
+
     engines: list[_core.GameEngine] = []
     a_is_p0: list[bool] = []
     for i in range(pairs):
@@ -290,13 +324,16 @@ def pit_runners(
         group_a = [i for i in active if (engines[i].current_turn == 0) == a_is_p0[i]]
         group_b = [i for i in active if (engines[i].current_turn == 0) != a_is_p0[i]]
 
-        for grp, runner in ((group_a, runner_a), (group_b, runner_b)):
+        for grp, runner, g_dets, g_sims in (
+            (group_a, runner_a, eff_a_dets, eff_a_sims),
+            (group_b, runner_b, eff_b_dets, eff_b_sims),
+        ):
             if not grp:
                 continue
             pols = runner(
                 [engines[i] for i in grp],
-                determinizations,
-                sims_per_det,
+                g_dets,
+                g_sims,
                 1.5,
                 seed * 1000 + ply,
             )
@@ -375,6 +412,10 @@ def pit_models(
     )
 
 
+def _fmt_mode(dets: int, sims: int) -> str:
+    return "PURE 0-SEARCH" if sims == 0 else f"{dets} det x {sims} sims ISMCTS"
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="Paired-board arena evaluation for Junqi-Zero checkpoints")
     p.add_argument("--candidate", required=True)
@@ -382,17 +423,25 @@ def main() -> None:
     p.add_argument("--pairs", type=int, default=50, help="Paired deals (total games = pairs * 2)")
     p.add_argument("--determinizations", type=int, default=1)
     p.add_argument("--sims-per-det", type=int, default=0, help="0 = pure 0-search Transformer intuition; >0 = ISMCTS")
+    p.add_argument("--cand-dets", type=int, default=None, help="Override determinizations for candidate only")
+    p.add_argument("--cand-sims", type=int, default=None, help="Override sims-per-det for candidate only")
+    p.add_argument("--base-dets", type=int, default=None, help="Override determinizations for baseline only")
+    p.add_argument("--base-sims", type=int, default=None, help="Override sims-per-det for baseline only")
     p.add_argument("--device", default="auto", choices=["auto", "mlx", "mps", "cuda", "cpu"])
     args = p.parse_args()
+
+    eff_cand_dets = args.determinizations if args.cand_dets is None else args.cand_dets
+    eff_cand_sims = args.sims_per_det if args.cand_sims is None else args.cand_sims
+    eff_base_dets = args.determinizations if args.base_dets is None else args.base_dets
+    eff_base_sims = args.sims_per_det if args.base_sims is None else args.base_sims
 
     backend = resolve_arena_device(args.device, args.candidate, args.baseline)
     runner_a, tag_a = build_mcts_runner(args.candidate, backend)
     runner_b, _ = build_mcts_runner(args.baseline, backend)
-    mode_tag = (
-        "PURE 0-SEARCH INTUITION"
-        if args.sims_per_det == 0
-        else f"{args.determinizations} det x {args.sims_per_det} sims ISMCTS"
-    )
+    if (eff_cand_dets, eff_cand_sims) == (eff_base_dets, eff_base_sims):
+        mode_tag = _fmt_mode(eff_cand_dets, eff_cand_sims)
+    else:
+        mode_tag = f"Cand=({_fmt_mode(eff_cand_dets, eff_cand_sims)}) vs Base=({_fmt_mode(eff_base_dets, eff_base_sims)})"
     print(
         f"[Arena] Backend={tag_a} | {args.pairs * 2} paired games | {mode_tag}",
         flush=True,
@@ -403,11 +452,17 @@ def main() -> None:
         pairs=args.pairs,
         determinizations=args.determinizations,
         sims_per_det=args.sims_per_det,
+        cand_dets=eff_cand_dets,
+        cand_sims=eff_cand_sims,
+        base_dets=eff_base_dets,
+        base_sims=eff_base_sims,
     )
     print(
         f"[Arena] Candidate vs Baseline ({args.pairs * 2} paired games): "
-        f"W={int(res['a_wins'])} L={int(res['b_wins'])} D={int(res['draws'])} "
-        f"[rep={int(res['draw_rep'])}, no_cap={int(res['draw_no_cap'])}, step_cap={int(res['draw_step_cap'])}] | "
+        f"W={int(res['a_wins'])} L={int(res['b_wins'])} "
+        f"Win[flag={int(res['win_flag'])}, no_mov={int(res['win_no_mov'])}, stale={int(res['win_stale'])}] | "
+        f"D={int(res['draws'])} "
+        f"Draw[rep={int(res['draw_rep'])}, no_cap={int(res['draw_no_cap'])}, step_cap={int(res['draw_step_cap'])}, mutual={int(res['draw_mutual'])}] | "
         f"Score={res['a_score'] * 100:.1f}% | AdjVal={res['a_adj_val']:+.3f} | ELO={res['elo_diff']:+.1f}"
     )
 

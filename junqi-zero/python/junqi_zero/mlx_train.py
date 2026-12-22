@@ -483,7 +483,9 @@ def train_loop_mlx(cfg: TrainConfig) -> Path:
 
         print(
             f"[Iter {it:04d}/{total_target_iters:04d}] selfplay={sp_sec:.2f}s ({int(sp_stats['samples'])} pos, "
-            f"avg_len={sp_stats['avg_steps']:.1f}, W/L/D={int(sp_stats['p0_wins'])}/{int(sp_stats['p1_wins'])}/{int(sp_stats['draws'])}, "
+            f"avg_len={sp_stats['avg_steps']:.1f}, W/L/D={int(sp_stats['p0_wins'])}/{int(sp_stats['p1_wins'])}/{int(sp_stats['draws'])} "
+            f"Win[f={int(sp_stats['win_flag'])},nm={int(sp_stats['win_no_mov'])},st={int(sp_stats['win_stale'])}] "
+            f"Draw[r={int(sp_stats['draw_rep'])},nc={int(sp_stats['draw_no_cap'])},sc={int(sp_stats['draw_step_cap'])},m={int(sp_stats['draw_mutual'])}], "
             f"|z|={sp_stats['avg_abs_z']:.2f}) | train={tr_sec:.2f}s | lr={cur_lr:.2e} | "
             f"pol={avg_pl:.4f} val={avg_vl:.4f} | buf={len(replay)} | {games_per_h:.0f} games/h"
         )

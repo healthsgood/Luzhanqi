@@ -62,6 +62,15 @@ pub enum DrawCause {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
+pub enum WinCause {
+    None = 0,
+    FlagCaptured = 1,
+    AllMovableEliminated = 2,
+    StalemateNoMoves = 3,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum CombatOutcome {
     None = 0,
     AttackerWins = 1,
@@ -152,6 +161,7 @@ pub struct GameState {
     pub player0_side: Side,
     pub player1_side: Side,
     pub phase: GamePhase,
+    pub win_cause: WinCause,
     pub draw_cause: DrawCause,
     /// Player slot (0 or 1) who played the move that triggered a repetition draw (255 = N/A)
     pub draw_initiator: u8,
@@ -204,6 +214,7 @@ impl GameState {
             player0_side: Side::None,
             player1_side: Side::None,
             phase: GamePhase::Playing,
+            win_cause: WinCause::None,
             draw_cause: DrawCause::None,
             draw_initiator: 255,
             total_steps: 0,
@@ -540,6 +551,7 @@ impl GameState {
                                 } else {
                                     GamePhase::Player1Win
                                 };
+                                self.win_cause = WinCause::FlagCaptured;
                             }
                         }
                         CombatOutcome::DefenderWins => {
@@ -580,10 +592,12 @@ impl GameState {
             }
             if !p0_has {
                 self.phase = GamePhase::Player1Win;
+                self.win_cause = WinCause::AllMovableEliminated;
                 return;
             }
             if !p1_has {
                 self.phase = GamePhase::Player0Win;
+                self.win_cause = WinCause::AllMovableEliminated;
                 return;
             }
         }
@@ -594,6 +608,7 @@ impl GameState {
             } else {
                 GamePhase::Player0Win
             };
+            self.win_cause = WinCause::StalemateNoMoves;
             return;
         }
 
