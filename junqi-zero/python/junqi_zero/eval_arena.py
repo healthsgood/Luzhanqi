@@ -19,7 +19,16 @@ import numpy as np
 import torch
 
 from . import _core
-from .model import JunqiZeroNet, ModelConfig, pick_device
+from .model import (
+    GLOBAL_FEATURES,
+    NODE_COUNT,
+    ROWS,
+    COLS,
+    SPATIAL_CHANNELS,
+    JunqiZeroNet,
+    ModelConfig,
+    pick_device,
+)
 from .train import run_batched_ismcts
 
 MctsRunner = Callable[
@@ -60,9 +69,52 @@ def load_model(ckpt_path: str, device: torch.device) -> JunqiZeroNet:
     return model
 
 
+def _encode_batch_for_pure_policy(
+    engines: list[_core.GameEngine],
+) -> tuple[np.ndarray, np.ndarray, list[list[int]]]:
+    b = len(engines)
+    sp = np.empty((b, SPATIAL_CHANNELS, NODE_COUNT), dtype=np.float32)
+    gl = np.empty((b, GLOBAL_FEATURES), dtype=np.float32)
+    legal_list: list[list[int]] = []
+    for i, eng in enumerate(engines):
+        s_flat, g_flat = eng.encode_observation(sym=0)
+        sp[i] = np.asarray(s_flat, dtype=np.float32).reshape(SPATIAL_CHANNELS, NODE_COUNT)
+        gl[i] = np.asarray(g_flat, dtype=np.float32)
+        legal_list.append(eng.legal_actions())
+    return sp, gl, legal_list
+
+
+def _logits_to_legal_policies(
+    logits_np: np.ndarray,
+    vals_np: np.ndarray,
+    legal_list: list[list[int]],
+) -> list[tuple[list[int], list[float], float]]:
+    out: list[tuple[list[int], list[float], float]] = []
+    for i, acts in enumerate(legal_list):
+        if not acts:
+            out.append(([], [], 0.0))
+            continue
+        row = logits_np[i]
+        act_logits = np.asarray([row[a] for a in acts], dtype=np.float32)
+        act_logits -= float(np.max(act_logits))
+        probs = np.exp(np.clip(act_logits, -40.0, 0.0))
+        s = float(probs.sum())
+        if s > 0.0 and math.isfinite(s):
+            probs /= s
+        else:
+            probs = np.full(len(acts), 1.0 / len(acts), dtype=np.float32)
+        out.append((acts, probs.tolist(), float(vals_np[i])))
+    return out
+
+
 def build_mcts_runner(ckpt_path: str, backend_device: str) -> tuple[MctsRunner, str]:
-    """Loads a checkpoint into either MLX (compiled FP16 async-2buf) or PyTorch (FP16 MPS/CUDA / FP32 CPU)."""
+    """Loads a checkpoint into either MLX (compiled FP16) or PyTorch (FP16 MPS/CUDA / FP32 CPU).
+
+    Supports `sims_per_det == 0` (pure 1-pass Transformer intuition) as well as `sims_per_det >= 1` (ISMCTS).
+    """
     if backend_device == "mlx":
+        import mlx.core as mx
+
         from .mlx_model import load_pt_into_mlx
         from .mlx_train import MlxInferenceRunner
 
@@ -77,6 +129,15 @@ def build_mcts_runner(ckpt_path: str, backend_device: str) -> tuple[MctsRunner, 
             c_puct: float,
             seed: int,
         ) -> list[tuple[list[int], list[float], float]]:
+            if sims_per_det == 0:
+                sp, gl, legal_list = _encode_batch_for_pure_policy(engines)
+                logits_mx, vals_mx = runner._forward(mx.array(sp), mx.array(gl))
+                mx.eval(logits_mx, vals_mx)
+                return _logits_to_legal_policies(
+                    np.asarray(logits_mx, dtype=np.float32),
+                    np.asarray(vals_mx, dtype=np.float32),
+                    legal_list,
+                )
             return runner.run_batched_ismcts(
                 engines=engines,
                 determinizations=determinizations,
@@ -86,10 +147,11 @@ def build_mcts_runner(ckpt_path: str, backend_device: str) -> tuple[MctsRunner, 
                 seed=seed,
             )
 
-        return _run_mlx, "mlx (FP16 async-2buf)"
+        return _run_mlx, "mlx (FP16)"
 
     device = pick_device(backend_device)
     model = load_model(ckpt_path, device)
+    infer_dtype = next(model.parameters()).dtype
     tag = f"{device.type} ({'FP16' if device.type in ('mps', 'cuda') else 'FP32'})"
 
     def _run_pt(
@@ -99,6 +161,19 @@ def build_mcts_runner(ckpt_path: str, backend_device: str) -> tuple[MctsRunner, 
         c_puct: float,
         seed: int,
     ) -> list[tuple[list[int], list[float], float]]:
+        if sims_per_det == 0:
+            sp, gl, legal_list = _encode_batch_for_pure_policy(engines)
+            with torch.no_grad():
+                sp_t = torch.from_numpy(sp.reshape(len(engines), SPATIAL_CHANNELS, ROWS, COLS)).to(
+                    device=device, dtype=infer_dtype
+                )
+                gl_t = torch.from_numpy(gl).to(device=device, dtype=infer_dtype)
+                logits, vals = model(sp_t, gl_t)
+            return _logits_to_legal_policies(
+                logits.detach().to(device="cpu", dtype=torch.float32).numpy(),
+                vals.detach().to(device="cpu", dtype=torch.float32).numpy(),
+                legal_list,
+            )
         return run_batched_ismcts(
             model=model,
             engines=engines,
@@ -304,18 +379,22 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Paired-board arena evaluation for Junqi-Zero checkpoints")
     p.add_argument("--candidate", required=True)
     p.add_argument("--baseline", required=True)
-    p.add_argument("--pairs", type=int, default=20)
-    p.add_argument("--determinizations", type=int, default=4)
-    p.add_argument("--sims-per-det", type=int, default=32)
+    p.add_argument("--pairs", type=int, default=50, help="Paired deals (total games = pairs * 2)")
+    p.add_argument("--determinizations", type=int, default=1)
+    p.add_argument("--sims-per-det", type=int, default=0, help="0 = pure 0-search Transformer intuition; >0 = ISMCTS")
     p.add_argument("--device", default="auto", choices=["auto", "mlx", "mps", "cuda", "cpu"])
     args = p.parse_args()
 
     backend = resolve_arena_device(args.device, args.candidate, args.baseline)
     runner_a, tag_a = build_mcts_runner(args.candidate, backend)
     runner_b, _ = build_mcts_runner(args.baseline, backend)
+    mode_tag = (
+        "PURE 0-SEARCH INTUITION"
+        if args.sims_per_det == 0
+        else f"{args.determinizations} det x {args.sims_per_det} sims ISMCTS"
+    )
     print(
-        f"[Arena] Backend={tag_a} | {args.pairs * 2} paired games | "
-        f"{args.determinizations} det x {args.sims_per_det} sims",
+        f"[Arena] Backend={tag_a} | {args.pairs * 2} paired games | {mode_tag}",
         flush=True,
     )
     res = pit_runners(

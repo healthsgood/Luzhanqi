@@ -207,18 +207,20 @@ def test_mlx_eval_arena_and_draw_breakdown(tmp_path: Path) -> None:
     runner_b, _ = build_mcts_runner(str(ckpt_b), "mlx")
     assert "mlx" in tag
 
-    res = pit_runners(
-        runner_a,
-        runner_b,
-        pairs=2,
-        determinizations=1,
-        sims_per_det=2,
-        max_total_steps=80,
-        verbose=False,
-    )
-    assert int(res["finished"]) == 4
-    assert int(res["a_wins"] + res["b_wins"] + res["draws"]) == 4
-    assert int(res["draw_rep"] + res["draw_no_cap"] + res["draw_step_cap"]) == int(res["draws"])
+    # Verify BOTH pure 0-search Transformer intuition and ISMCTS modes
+    for sims in (0, 2):
+        res = pit_runners(
+            runner_a,
+            runner_b,
+            pairs=2,
+            determinizations=1,
+            sims_per_det=sims,
+            max_total_steps=80,
+            verbose=False,
+        )
+        assert int(res["finished"]) == 4
+        assert int(res["a_wins"] + res["b_wins"] + res["draws"]) == 4
+        assert int(res["draw_rep"] + res["draw_no_cap"] + res["draw_step_cap"]) == int(res["draws"])
 
 
 def test_mlx_sft_warmstart_end_to_end(tmp_path: Path) -> None:
