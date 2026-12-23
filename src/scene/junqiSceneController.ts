@@ -1537,7 +1537,7 @@ export class JunqiSceneController {
     if (this.weatherLerp >= 1) {
       if (this.targetPreset.lampIntensity > 0.5) {
         this.flameTime += dt;
-        const flicker = 1 + Math.sin(this.flameTime * 7.3) * 0.03 + Math.cos(this.flameTime * 13.1) * 0.02;
+        const flicker = 1 + Math.sin(this.flameTime * 6.5) * 0.015 + Math.cos(this.flameTime * 11.7) * 0.01;
         this.lampLight.intensity = this.targetPreset.lampIntensity * flicker;
       }
       return;

@@ -166,10 +166,10 @@ export function createPaperBoardTextures(graph: BoardGraph): PaperBoardTextureSe
   ctx.lineWidth = 8;
   ctx.stroke(edgePath);
 
-  // 2. Crisp vintage offset printing ink
-  const inkBlack = '#1d1915';
-  const inkRed = '#92281e';
-  const inkBorder = '#26201a';
+  // 2. Crisp vintage offset printing ink (high readability for iPad seniors)
+  const inkBlack = '#161310';
+  const inkRed = '#8e1d16';
+  const inkBorder = '#1e1914';
 
   ctx.strokeStyle = inkBorder;
   ctx.lineWidth = 10;
@@ -258,29 +258,29 @@ export function createPaperBoardTextures(graph: BoardGraph): PaperBoardTextureSe
     if (node.type === NodeType.Normal) {
       const rw = 104;
       const rh = 64;
-      ctx.fillStyle = '#f2e6cb';
+      ctx.fillStyle = '#f7edd8';
       ctx.fillRect(cx - rw * 0.5, cy - rh * 0.5, rw, rh);
       ctx.strokeStyle = inkBlack;
-      ctx.lineWidth = 5;
+      ctx.lineWidth = 5.5;
       ctx.strokeRect(cx - rw * 0.5, cy - rh * 0.5, rw, rh);
     } else if (node.type === NodeType.Camp) {
-      ctx.fillStyle = '#f5ead1';
+      ctx.fillStyle = '#faf2df';
       ctx.beginPath();
       ctx.arc(cx, cy, 52, 0, Math.PI * 2);
       ctx.fill();
       ctx.strokeStyle = inkBlack;
-      ctx.lineWidth = 6.5;
+      ctx.lineWidth = 7;
       ctx.stroke();
 
       ctx.strokeStyle = inkRed;
-      ctx.lineWidth = 3;
+      ctx.lineWidth = 3.5;
       ctx.beginPath();
       ctx.arc(cx, cy, 41, 0, Math.PI * 2);
       ctx.stroke();
     } else if (node.type === NodeType.Headquarters) {
       const rw = 122;
       const rh = 76;
-      ctx.fillStyle = '#f6ebd0';
+      ctx.fillStyle = '#faf2df';
       ctx.beginPath();
       ctx.roundRect(cx - rw * 0.5, cy - rh * 0.5, rw, rh, 18);
       ctx.fill();
@@ -450,23 +450,23 @@ export class PieceTextureCache {
     const ctx = canvas.getContext('2d')!;
 
     const isRed = side === Side.Red;
-    const primary = isRed ? '#b6241a' : '#184b8c';
-    const subtleBg = isRed ? '#fdf6ea' : '#f3f7fb';
+    const primary = isRed ? '#b8140d' : '#0d4196';
+    const subtleBg = isRed ? '#fffcf4' : '#f2f7ff';
 
     ctx.fillStyle = subtleBg;
     ctx.fillRect(0, 0, w, h);
 
     ctx.strokeStyle = primary;
-    ctx.lineWidth = 14;
+    ctx.lineWidth = 16;
     ctx.strokeRect(10, 10, w - 20, h - 20);
 
-    ctx.strokeStyle = isRed ? 'rgba(182,36,26,0.38)' : 'rgba(24,75,140,0.38)';
-    ctx.lineWidth = 3;
-    ctx.strokeRect(24, 24, w - 48, h - 48);
+    ctx.strokeStyle = isRed ? 'rgba(184,20,13,0.42)' : 'rgba(13,65,150,0.42)';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(25, 25, w - 50, h - 50);
 
     const label = RANK_LABELS[rank];
     ctx.fillStyle = primary;
-    ctx.font = '900 100px "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Songti SC", sans-serif';
+    ctx.font = '900 108px "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Songti SC", sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(label, w * 0.5, h * 0.5 + 5);
@@ -490,20 +490,20 @@ export class PieceTextureCache {
     const ctx = canvas.getContext('2d')!;
 
     const grad = ctx.createLinearGradient(0, 0, w, h);
-    grad.addColorStop(0, '#475643');
-    grad.addColorStop(1, '#313d2e');
+    grad.addColorStop(0, '#5b6d55');
+    grad.addColorStop(1, '#42523e');
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, w, h);
 
-    ctx.strokeStyle = 'rgba(225,212,175,0.46)';
-    ctx.lineWidth = 8;
+    ctx.strokeStyle = 'rgba(246,234,198,0.68)';
+    ctx.lineWidth = 9;
     ctx.strokeRect(18, 18, w - 36, h - 36);
-    ctx.strokeStyle = 'rgba(225,212,175,0.24)';
-    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = 'rgba(246,234,198,0.36)';
+    ctx.lineWidth = 3;
     ctx.strokeRect(32, 32, w - 64, h - 64);
 
-    ctx.strokeStyle = 'rgba(230,214,174,0.36)';
-    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(246,234,198,0.52)';
+    ctx.lineWidth = 3.5;
     ctx.beginPath();
     ctx.moveTo(w * 0.5, 52);
     ctx.lineTo(w - 78, h * 0.5);
@@ -512,8 +512,8 @@ export class PieceTextureCache {
     ctx.closePath();
     ctx.stroke();
 
-    ctx.fillStyle = 'rgba(230,214,174,0.58)';
-    ctx.font = 'bold 48px sans-serif';
+    ctx.fillStyle = 'rgba(246,234,198,0.78)';
+    ctx.font = 'bold 52px sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText('★', w * 0.5, h * 0.5 + 3);
