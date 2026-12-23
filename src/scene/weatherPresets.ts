@@ -139,14 +139,24 @@ export function getWeatherPreset(id: WeatherPresetId): WeatherPreset {
   return WEATHER_PRESETS.find((p) => p.id === id) ?? WEATHER_PRESETS[1];
 }
 
+const WEATHER_IDS: ReadonlySet<string> = new Set(WEATHER_PRESETS.map((p) => p.id));
+
 /**
  * Selects courtyard lighting & backdrop automatically based on real local wall-clock time:
  * - 05:00 - 08:59: Morning dew (晨露微光)
  * - 09:00 - 16:59: Daytime — realistic 75% sunny (晴朗树影) / 25% rainy (雨天积水)
  * - 17:00 - 18:59: Dusk (黄昏暮色)
  * - 19:00 - 04:59: Night (傍晚煤油灯)
+ *
+ * Supports an optional hidden URL preview param (e.g. `?weather=evening_lamp`) with zero UI clutter.
  */
 export function resolveAutoWeatherPreset(daytimeChoice?: 'sunny' | 'rainy_wet', date = new Date()): WeatherPresetId {
+  if (typeof window !== 'undefined') {
+    const param = new URLSearchParams(window.location.search).get('weather');
+    if (param && WEATHER_IDS.has(param)) {
+      return param as WeatherPresetId;
+    }
+  }
   const hour = date.getHours();
   if (hour >= 5 && hour < 9) return 'morning_dew';
   if (hour >= 9 && hour < 17) {
