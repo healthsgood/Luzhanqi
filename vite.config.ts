@@ -49,7 +49,7 @@ export default defineConfig({
     })
   ],
   optimizeDeps: {
-    exclude: ['onnxruntime-web', 'onnxruntime-web/webgpu']
+    exclude: ['onnxruntime-web', 'onnxruntime-web/wasm']
   },
   worker: {
     format: 'es'

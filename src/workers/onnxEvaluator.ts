@@ -1,4 +1,4 @@
-import type * as OrtModule from 'onnxruntime-web/webgpu';
+import type * as OrtModule from 'onnxruntime-web/wasm';
 import { toFloat16Array, toFloat32Array } from '../core/float16';
 import {
   NEURAL_ACTION_SPACE,
@@ -19,8 +19,10 @@ export class OnnxNeuralEvaluator {
   async loadFromBuffer(buffer: ArrayBuffer, modelName: string): Promise<{ backend: string; isFp16: boolean }> {
     await this.dispose();
 
-    // Lazy-load onnxruntime-web/webgpu ONLY when an .onnx model is actually loaded (zero overhead otherwise!)
-    const ort = this.ort ?? (await import('onnxruntime-web/webgpu'));
+    // Lazy-load onnxruntime-web/wasm ONLY when an .onnx model is actually loaded (zero overhead otherwise!).
+    // Uses the compact ~14 MiB SIMD WASM binary instead of the 27 MiB WebGPU asyncify binary so
+    // static hosts with a 25 MiB single-file limit (e.g. EdgeOne Pages) deploy cleanly and offline PWAs work without CDNs.
+    const ort = this.ort ?? (await import('onnxruntime-web/wasm'));
     this.ort = ort;
 
     // Single-threaded WASM works cleanly across all browsers/PWAs without COOP/COEP headers
@@ -29,29 +31,15 @@ export class OnnxNeuralEvaluator {
 
     const bytes = new Uint8Array(buffer);
     let session: OrtModule.InferenceSession | null = null;
-    let chosenBackend = 'WASM';
+    const chosenBackend = 'WASM';
 
-    const candidates: Array<{ ep: string; label: string }> = [
-      { ep: 'webgpu', label: 'WebGPU' },
-      { ep: 'wasm', label: 'WASM' }
-    ];
-
-    let lastErr: unknown = null;
-    for (const c of candidates) {
-      try {
-        session = await ort.InferenceSession.create(bytes, {
-          executionProviders: [c.ep],
-          graphOptimizationLevel: 'all'
-        });
-        chosenBackend = c.label;
-        break;
-      } catch (err) {
-        lastErr = err;
-      }
-    }
-
-    if (!session) {
-      throw lastErr instanceof Error ? lastErr : new Error('无法初始化 ONNX 推理引擎');
+    try {
+      session = await ort.InferenceSession.create(bytes, {
+        executionProviders: ['wasm'],
+        graphOptimizationLevel: 'all'
+      });
+    } catch (err) {
+      throw err instanceof Error ? err : new Error('无法初始化 ONNX 推理引擎');
     }
 
     this.session = session;
