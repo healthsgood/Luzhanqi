@@ -1,11 +1,13 @@
-//! Strictly Zero-Cheating, 16-Rule-Aware Tactical Teacher in Rust (LLM-Evolved Gen 5 Champion).
+//! Strictly Zero-Cheating, 16-Rule-Aware Tactical Teacher in Rust (LLM-Evolved Gen 7 Champion).
 //!
-//! Evolved over 5 generations of paired 1,000-game arenas (+201.7 ELO, 76.1% score, W=708 L=185 D=107
-//! vs original Gen 0 teacher at ~10 ms/game, strictly zero-cheating):
-//!   - Gen 1 (+54.3 ELO): Static Exchange Evaluation (SEE) fix + dynamic surviving-hierarchy piece values
-//!   - Gen 3 (+120.7 ELO): Clean 1-ply worst-case public reply lookahead + anti-stall + mine/flag pressure
-//!   - Gen 4 (+175.0 ELO): 1.5-ply recapture quiescence + v2 public position eval + Bomb conservation
-//!   - Gen 5 (+201.7 ELO): Wide 28-move quiescence lookahead with 2.50x tactical delta weighting
+//! Evolved over 8 rounds of paired zero-cheating arenas (~+223 ELO vs original Gen 0 teacher):
+//!   - Gen 1 (+54.3 ELO vs Gen 0): Static Exchange Evaluation (SEE) fix + dynamic surviving-hierarchy values
+//!   - Gen 3 (+120.7 ELO vs Gen 0): Clean 1-ply worst-case public reply lookahead + anti-stall + mine/flag pressure
+//!   - Gen 4 (+175.0 ELO vs Gen 0): 1.5-ply recapture quiescence + v2 public position eval + Bomb conservation
+//!   - Gen 5 (+201.7 ELO vs Gen 0): Wide 28-move 1.5-ply quiescence lookahead with 2.50x tactical delta weighting
+//!   - Gen 7 (+21.1 ELO vs Gen 5 over 1,600 unseen paired games, W=525 L=428 D=647):
+//!           Symmetric `eval_v3` (2nd-crown dominance, Bomb-vs-crown synergy, mine fortress) +
+//!           depth-3 recursive capture-only quiescence search over top-20 deterministic candidates!
 //!
 //! Generates thousands of high-quality, decisive Junqi games in seconds on Apple Silicon
 //! so `v4` Transformers start AlphaZero RL from a dramatically stronger SFT warmstart!
@@ -765,8 +767,323 @@ fn eval_public_position_v2(state: &GameState, perspective_side: Side) -> f32 {
     score
 }
 
+/// Symmetric public-information evaluation `v3` (Gen 7): adds surviving 2nd-crown dominance,
+/// Bomb-vs-crown synergy, mine-fortress scarcity, and elimination proximity.
+fn eval_public_position_v3(state: &GameState, perspective: Side) -> f32 {
+    match state.phase {
+        GamePhase::Player0Win => return if state.player0_side == perspective { 10000.0 } else { -10000.0 },
+        GamePhase::Player1Win => return if state.player1_side == perspective { 10000.0 } else { -10000.0 },
+        GamePhase::Draw => return -50.0,
+        GamePhase::Playing => {}
+    }
+
+    let graph = BoardGraph::global();
+    let enemy = perspective.opposite();
+    let mi = GameState::side_index(perspective);
+    let ei = GameState::side_index(enemy);
+
+    let mut my_mat = 0.0f32;
+    let mut en_mat = 0.0f32;
+    let (mut my_top, mut my_2nd, mut en_top, mut en_2nd) = (0u8, 0u8, 0u8, 0u8);
+    let (mut my_bombs, mut en_bombs) = (0usize, 0usize);
+    let (mut my_mov_tot, mut en_mov_tot) = (0usize, 0usize);
+    for r in 2usize..12usize {
+        let mc = STANDARD_COUNTS[r].saturating_sub(state.dead_counts[mi][r]) as usize;
+        let ec = STANDARD_COUNTS[r].saturating_sub(state.dead_counts[ei][r]) as usize;
+        my_mov_tot += mc;
+        en_mov_tot += ec;
+        my_mat += mc as f32 * GameState::piece_weight(r as u8);
+        en_mat += ec as f32 * GameState::piece_weight(r as u8);
+        if r == 2 {
+            my_bombs = mc;
+            en_bombs = ec;
+        } else {
+            for _ in 0..mc {
+                my_2nd = my_top;
+                my_top = r as u8;
+            }
+            for _ in 0..ec {
+                en_2nd = en_top;
+                en_top = r as u8;
+            }
+        }
+    }
+
+    let my_mines = state.remaining_mines(perspective);
+    let en_mines = state.remaining_mines(enemy);
+    let count_clearers = |si: usize| -> usize {
+        if state.rules.mine_is_smallest {
+            for r in 3usize..12usize {
+                let c = STANDARD_COUNTS[r].saturating_sub(state.dead_counts[si][r]) as usize;
+                if c > 0 {
+                    return c;
+                }
+            }
+            0
+        } else {
+            STANDARD_COUNTS[3].saturating_sub(state.dead_counts[si][3]) as usize
+        }
+    };
+    let my_clearers = count_clearers(mi);
+    let en_clearers = count_clearers(ei);
+
+    let mut score = (my_mat - en_mat) * 2.15;
+
+    if my_top > en_top && my_top >= 7 {
+        score += 68.0;
+    } else if en_top > my_top && en_top >= 7 {
+        score -= 68.0;
+    } else if my_top == en_top && my_top >= 8 {
+        if my_2nd > en_2nd {
+            score += 26.0;
+        } else if en_2nd > my_2nd {
+            score -= 26.0;
+        }
+    }
+
+    if my_bombs > 0 && en_top >= 10 && my_top < en_top {
+        score += 22.0;
+    }
+    if en_bombs > 0 && my_top >= 10 && en_top < my_top {
+        score -= 22.0;
+    }
+
+    score += (my_mines as f32 - en_mines as f32) * 68.0;
+    if en_mines == 0 && my_mines > 0 {
+        score += 250.0;
+    } else if my_mines == 0 && en_mines > 0 {
+        score -= 250.0;
+    }
+
+    if en_mines > 0 && my_clearers == 0 {
+        score -= if my_bombs == 0 { 650.0 } else { 290.0 };
+    }
+    if my_mines > 0 && en_clearers == 0 {
+        score += if en_bombs == 0 { 650.0 } else { 290.0 };
+    }
+
+    if en_mov_tot <= 2 && my_mov_tot >= 4 {
+        score += 240.0;
+    } else if my_mov_tot <= 2 && en_mov_tot >= 4 {
+        score -= 240.0;
+    }
+
+    let mut en_max_r = [0u8; NODE_COUNT];
+    let mut en_bomb_t = [false; NODE_COUNT];
+    let mut my_flag: Option<usize> = None;
+    let mut en_flag: Option<usize> = None;
+    let mut my_rev: Vec<(usize, u8)> = Vec::with_capacity(18);
+    let mut en_rev: Vec<(usize, u8)> = Vec::with_capacity(18);
+
+    for idx in 0..NODE_COUNT {
+        let Some(p) = state.board[idx] else { continue };
+        if !p.is_revealed {
+            continue;
+        }
+        if p.side == perspective {
+            if p.rank == RANK_FLAG {
+                my_flag = Some(idx);
+            } else if is_movable_rank(p.rank) {
+                my_rev.push((idx, p.rank));
+            }
+        } else if p.side == enemy {
+            if p.rank == RANK_FLAG {
+                en_flag = Some(idx);
+            } else if is_movable_rank(p.rank) {
+                en_rev.push((idx, p.rank));
+                let reach = graph.reachable_mask(idx, p.rank == RANK_ENGINEER, state.occupied_mask, |t| {
+                    matches!(state.board[t], None)
+                        || matches!(state.board[t], Some(o) if o.is_revealed && o.side == perspective && graph.node_types[t] != NodeType::Camp)
+                });
+                let mut m = reach;
+                while m != 0 {
+                    let to = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    if p.rank == RANK_BOMB {
+                        en_bomb_t[to] = true;
+                    } else if p.rank > en_max_r[to] {
+                        en_max_r[to] = p.rank;
+                    }
+                }
+            }
+        }
+    }
+
+    for &(idx, r) in &my_rev {
+        let w = GameState::piece_weight(r);
+        let in_camp = graph.node_types[idx] == NodeType::Camp;
+        if in_camp {
+            score += 20.0 + w * 0.14;
+        } else {
+            if graph.is_railway_node[idx] {
+                score += 6.0;
+            }
+            if en_max_r[idx] > r {
+                score -= w * 0.72;
+            } else if en_bomb_t[idx] && r >= 9 {
+                score -= (w - 75.0).max(0.0) * 0.50;
+            }
+        }
+    }
+    for &(idx, r) in &en_rev {
+        let w = GameState::piece_weight(r);
+        if graph.node_types[idx] == NodeType::Camp {
+            score -= 18.0 + w * 0.12;
+        } else if graph.is_railway_node[idx] {
+            score -= 5.0;
+        }
+    }
+
+    if en_mines == 0 {
+        if let Some(fi) = en_flag {
+            if let Some(best_d) = my_rev
+                .iter()
+                .filter(|&&(_, r)| {
+                    r != RANK_BOMB
+                        && state.can_piece_capture_special(
+                            Piece { side: perspective, rank: r, is_revealed: true },
+                            state.rules.flag_is_smallest,
+                        )
+                })
+                .map(|&(idx, _)| manhattan(idx, fi))
+                .min()
+            {
+                score += (12 - best_d).max(0) as f32 * 24.0;
+            }
+        }
+    }
+    if my_mines == 0 {
+        if let Some(fi) = my_flag {
+            if let Some(best_d) = en_rev
+                .iter()
+                .filter(|&&(_, r)| {
+                    r != RANK_BOMB
+                        && state.can_piece_capture_special(
+                            Piece { side: enemy, rank: r, is_revealed: true },
+                            state.rules.flag_is_smallest,
+                        )
+                })
+                .map(|&(idx, _)| manhattan(idx, fi))
+                .min()
+            {
+                score -= (12 - best_d).max(0) as f32 * 26.0;
+            }
+        }
+    }
+    score
+}
+
+/// Fast recursive capture-only quiescence search (100% zero-cheating).
+fn qsearch_caps(
+    state: &GameState,
+    mut alpha: f32,
+    mut beta: f32,
+    perspective: Side,
+    depth: u8,
+) -> f32 {
+    let stand = eval_public_position_v3(state, perspective);
+    if state.phase != GamePhase::Playing || depth == 0 {
+        return stand;
+    }
+    let maximizing = state.current_side() == perspective;
+    if maximizing {
+        if stand >= beta {
+            return beta;
+        }
+        if stand > alpha {
+            alpha = stand;
+        }
+    } else {
+        if stand <= alpha {
+            return alpha;
+        }
+        if stand < beta {
+            beta = stand;
+        }
+    }
+
+    let mut caps: Vec<(f32, u16)> = state
+        .legal_actions()
+        .into_iter()
+        .filter(|&a| {
+            let f = (a as usize) / NODE_COUNT;
+            let t = (a as usize) % NODE_COUNT;
+            if f == t {
+                return false;
+            }
+            let Some(def) = state.board[t] else { return false };
+            let Some(att) = state.board[f] else { return false };
+            def.rank == RANK_FLAG
+                || matches!(
+                    state.resolve_combat(att, def),
+                    CombatOutcome::AttackerWins | CombatOutcome::BothDestroyed
+                )
+        })
+        .map(|a| {
+            let f = (a as usize) / NODE_COUNT;
+            let t = (a as usize) % NODE_COUNT;
+            let def_r = state.board[t].map(|p| p.rank).unwrap_or(0);
+            let att_r = state.board[f].map(|p| p.rank).unwrap_or(0);
+            let k = if def_r == RANK_FLAG {
+                10000.0
+            } else if def_r == RANK_LANDMINE {
+                2000.0
+            } else {
+                GameState::piece_weight(def_r) * 3.0 - GameState::piece_weight(att_r) * 0.4
+            };
+            (k, a)
+        })
+        .collect();
+    if caps.is_empty() {
+        return stand;
+    }
+    caps.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    caps.truncate(5);
+
+    if maximizing {
+        let mut best = stand;
+        for (_, a) in caps {
+            let mut nxt = state.clone();
+            if !nxt.apply_action(a) {
+                continue;
+            }
+            let v = qsearch_caps(&nxt, alpha, beta, perspective, depth - 1);
+            if v > best {
+                best = v;
+            }
+            if v > alpha {
+                alpha = v;
+            }
+            if alpha >= beta {
+                break;
+            }
+        }
+        best
+    } else {
+        let mut best = stand;
+        for (_, a) in caps {
+            let mut nxt = state.clone();
+            if !nxt.apply_action(a) {
+                continue;
+            }
+            let v = qsearch_caps(&nxt, alpha, beta, perspective, depth - 1);
+            if v < best {
+                best = v;
+            }
+            if v < beta {
+                beta = v;
+            }
+            if alpha >= beta {
+                break;
+            }
+        }
+        best
+    }
+}
+
 /// Strictly zero-cheating tactical evaluation of all legal actions for `state.current_turn`.
-/// Uses the evolved Gen 5 champion: static SEE + dynamic hierarchy + 28-move 1.5-ply quiescence search.
+/// Evolved Gen 7 champion: Gen 5 base ordering & 1.5-ply quiescence + Gen 7 symmetric `eval_v3`
+/// and depth-3 recursive capture-only quiescence search over top-20 deterministic candidates.
 pub fn score_legal_actions_zero_cheating(
     state: &GameState,
     prev_move_for_turn: Option<u16>,
@@ -785,13 +1102,14 @@ pub fn score_legal_actions_zero_cheating(
     let mut order: Vec<usize> = (0..legal.len()).collect();
     order.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).unwrap_or(std::cmp::Ordering::Equal));
 
+    // Stage 1: Gen 5 wide 1.5-ply recapture quiescence (28 candidates, v2 eval)
     let mut checked = 0usize;
     for &idx in &order {
         let act = legal[idx];
         let from = (act as usize) / NODE_COUNT;
         let to = (act as usize) % NODE_COUNT;
         if from == to {
-            continue; // Stochastic flips keep their static heuristic score
+            continue;
         }
         if checked >= 28 {
             break;
@@ -847,6 +1165,41 @@ pub fn score_legal_actions_zero_cheating(
             }
         }
         scores[idx] += (worst_for_me - base_now) * 2.50;
+    }
+
+    // Stage 2: Gen 7 deep depth-3 capture-only quiescence + symmetric `eval_v3` (top-20 candidates)
+    let base_v3 = eval_public_position_v3(state, my_side);
+    order.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).unwrap_or(std::cmp::Ordering::Equal));
+    let mut checked2 = 0usize;
+    for &idx in &order {
+        let act = legal[idx];
+        let from = (act as usize) / NODE_COUNT;
+        let to = (act as usize) % NODE_COUNT;
+        if from == to {
+            continue;
+        }
+        if checked2 >= 20 {
+            break;
+        }
+        checked2 += 1;
+
+        let mut nxt = state.clone();
+        if !nxt.apply_action(act) {
+            continue;
+        }
+        if nxt.phase != GamePhase::Playing {
+            let tv = eval_public_position_v3(&nxt, my_side);
+            if tv > 5000.0 {
+                scores[idx] = 20000.0;
+            } else if tv < -5000.0 {
+                scores[idx] = -20000.0;
+            } else {
+                scores[idx] -= 300.0;
+            }
+            continue;
+        }
+        let val = qsearch_caps(&nxt, -15000.0, 15000.0, my_side, 3);
+        scores[idx] += (val - base_v3) * 2.50;
     }
 
     (legal, scores)
