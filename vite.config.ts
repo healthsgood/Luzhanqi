@@ -48,9 +48,6 @@ export default defineConfig({
       }
     })
   ],
-  optimizeDeps: {
-    exclude: ['onnxruntime-web', 'onnxruntime-web/wasm']
-  },
   worker: {
     format: 'es'
   },
