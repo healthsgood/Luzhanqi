@@ -23,6 +23,13 @@ import mlx.utils as mlx_utils
 import numpy as np
 import torch
 
+from .mlx_fused_kernels import (
+    adaln_supported,
+    attn_supported,
+    fused_adaln_rms_norm,
+    fused_msl_enabled,
+    fused_qknorm_graph_attn,
+)
 from .model import (
     ACTION_SPACE,
     GLOBAL_FEATURES,
@@ -111,8 +118,36 @@ class MlxGraphTransformerBlock(nn.Module):
         self.adaln.weight = mx.zeros((d_model * 4, global_dim), dtype=mx.float32)
         self.adaln.bias = mx.zeros((d_model * 4,), dtype=mx.float32)
 
+        # Fused Metal kernel switch (plain Python attr -> NOT part of the parameter tree / checkpoints).
+        # None = follow JUNQI_MSL_FUSED env / mlx_fused_kernels.FUSED_MSL_DEFAULT. Resolved at trace time.
+        self.use_fused_msl: bool | None = None
+
+    def _fused_call(self, x: mx.array, g: mx.array, rel_idx: mx.array) -> mx.array:
+        """Same math as the reference path with 2 fused Metal kernels (keeping MLX steel GEMMs)."""
+        adaln_out = self.adaln(g)  # (B, 4D)
+        g1, b1, g2, b2 = mx.split(adaln_out, 4, axis=-1)  # strided (B, D) views, read in-kernel via strides
+        h = fused_adaln_rms_norm(x, self.norm1.weight, g1, b1, self.norm1.eps)
+        attn = fused_qknorm_graph_attn(
+            self.qkv(h),
+            self.q_norm.weight,
+            self.k_norm.weight,
+            self.rel_bias.weight,
+            rel_idx,
+            scale=self.attn_scale,
+            eps=self.q_norm.eps,
+        )
+        x = x + self.proj(attn)
+        h2 = fused_adaln_rms_norm(x, self.norm2.weight, g2, b2, self.norm2.eps)
+        return x + self.ffn(h2)
+
     def __call__(self, x: mx.array, g: mx.array, rel_idx: mx.array) -> mx.array:
         b, n, d = x.shape
+        if (
+            fused_msl_enabled(self.use_fused_msl)
+            and attn_supported(n, d, self.num_heads)
+            and adaln_supported(d)
+        ):
+            return self._fused_call(x, g, rel_idx)
         adaln_out = self.adaln(g)[:, None, :]  # (B, 1, 4D)
         g1, b1, g2, b2 = mx.split(adaln_out, 4, axis=-1)
 
@@ -139,7 +174,7 @@ class MlxGraphTransformerBlock(nn.Module):
 class MlxJunqiZeroNet(nn.Module):
     """Apple MLX mirror of `JunqiZeroNet(arch="transformer")` with exact weight & math parity."""
 
-    def __init__(self, cfg: ModelConfig | None = None) -> None:
+    def __init__(self, cfg: ModelConfig | None = None, use_fused_msl: bool | None = None) -> None:
         super().__init__()
         self.cfg = cfg or ModelConfig(arch="transformer")
         if self.cfg.arch not in ("transformer", "looped_transformer"):
@@ -217,6 +252,13 @@ class MlxJunqiZeroNet(nn.Module):
         self._rel_idx = mx.array(rel_np)
         self._diag_mask = mx.array(np.eye(NODE_COUNT, dtype=np.bool_)[None, :, :])
         self._diag_eye = mx.array(np.eye(NODE_COUNT, dtype=np.float32)[None, :, :])
+        if use_fused_msl is not None:
+            set_fused_msl(self, use_fused_msl)
+
+    def transformer_blocks(self) -> list[MlxGraphTransformerBlock]:
+        if self.cfg.arch == "transformer":
+            return list(self.blocks)
+        return list(self.in_blocks) + list(self.loop_blocks) + list(self.out_blocks)
 
     def __call__(
         self,
@@ -276,6 +318,16 @@ class MlxJunqiZeroNet(nn.Module):
             draw_logits = self.draw_head(h_val)  # (B, 3)
             policy_logits = mx.concatenate([policy_logits, draw_logits], axis=-1)
         return policy_logits, value
+
+
+def set_fused_msl(model: nn.Module, enabled: bool | None) -> None:
+    """Toggle the fused Metal kernels on every `MlxGraphTransformerBlock` (None = follow JUNQI_MSL_FUSED).
+
+    Takes effect for graphs traced afterwards (already-compiled `mx.compile` functions keep their path).
+    """
+    for _, mod in model.named_modules():
+        if isinstance(mod, MlxGraphTransformerBlock):
+            mod.use_fused_msl = enabled
 
 
 def count_mlx_parameters(model: nn.Module) -> int:
