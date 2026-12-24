@@ -5,7 +5,7 @@ mod teacher;
 
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use rand::SeedableRng;
+use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
 fn f32_slice_as_bytes(slice: &[f32]) -> &[u8] {
@@ -289,6 +289,207 @@ fn generate_teacher_games<'py>(
     )
 }
 
+/// High-throughput zero-Python-boxing batch environment for Pure 0-Search PPO (`mlx_pg` / `mlx_pg_v4`).
+/// Eliminates ~120M Python float allocations per iteration by returning raw contiguous `PyBytes` buffers
+/// and performing masked softmax sampling + `apply_action` straight in Rust.
+#[pyclass(name = "PgEnvBatch")]
+pub struct PyPgEnvBatch {
+    states: Vec<GameState>,
+    mutual_draw: bool,
+    rng: Xoshiro256PlusPlus,
+}
+
+#[pymethods]
+impl PyPgEnvBatch {
+    #[new]
+    #[pyo3(signature = (n_games, seed=2026, max_total_steps=400, mutual_draw=false))]
+    fn new(n_games: usize, seed: u64, max_total_steps: u16, mutual_draw: bool) -> Self {
+        let states: Vec<GameState> = (0..n_games)
+            .map(|i| {
+                let mut r = Xoshiro256PlusPlus::seed_from_u64(seed.wrapping_mul(10007).wrapping_add(i as u64));
+                let rules = if mutual_draw {
+                    RulesConfig::sample_for_training_v4(&mut r, max_total_steps)
+                } else {
+                    RulesConfig::sample_for_training(&mut r, max_total_steps)
+                };
+                GameState::new_random(rules, &mut r)
+            })
+            .collect();
+        Self {
+            states,
+            mutual_draw,
+            rng: Xoshiro256PlusPlus::seed_from_u64(seed.wrapping_add(999_983)),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.states.len()
+    }
+
+    fn active_indices(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.states.len());
+        for (i, st) in self.states.iter().enumerate() {
+            if st.phase == GamePhase::Playing {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    fn current_turns(&self, indices: Vec<usize>) -> Vec<u8> {
+        indices.into_iter().map(|i| self.states[i].current_turn).collect()
+    }
+
+    /// Encode canonical zero-cheating observations & legal moves for `indices` as contiguous raw bytes.
+    /// Returns `(sp_f32_bytes, gl_f32_bytes, legal_offsets_u32_bytes, legal_actions_u16_bytes)`.
+    fn encode_batch<'py>(
+        &self,
+        py: Python<'py>,
+        indices: Vec<usize>,
+    ) -> (
+        Bound<'py, PyBytes>,
+        Bound<'py, PyBytes>,
+        Bound<'py, PyBytes>,
+        Bound<'py, PyBytes>,
+    ) {
+        let b = indices.len();
+        let sp_stride = SPATIAL_CHANNELS * NODE_COUNT;
+        let gl_stride = if self.mutual_draw { GLOBAL_FEATURES_V4 } else { GLOBAL_FEATURES };
+        let use_v4 = self.mutual_draw;
+
+        let mut sp = vec![0.0f32; b * sp_stride];
+        let mut gl = vec![0.0f32; b * gl_stride];
+        let mut offsets = Vec::with_capacity(b + 1);
+        let mut acts = Vec::with_capacity(b * 32);
+        offsets.push(0u32);
+
+        for (k, &gi) in indices.iter().enumerate() {
+            let st = &self.states[gi];
+            let sp_row = &mut sp[k * sp_stride..(k + 1) * sp_stride];
+            let gl_row = &mut gl[k * gl_stride..(k + 1) * gl_stride];
+            if use_v4 {
+                st.encode_observation_v4(0, sp_row, gl_row);
+            } else {
+                st.encode_observation(0, sp_row, gl_row);
+            }
+            let leg = st.legal_actions();
+            acts.extend_from_slice(&leg);
+            offsets.push(acts.len() as u32);
+        }
+
+        (
+            PyBytes::new(py, f32_slice_as_bytes(&sp)),
+            PyBytes::new(py, f32_slice_as_bytes(&gl)),
+            PyBytes::new(py, u32_slice_as_bytes(&offsets)),
+            PyBytes::new(py, u16_slice_as_bytes(&acts)),
+        )
+    }
+
+    /// Masked softmax sampling + `apply_action` straight in Rust using raw `logits_f32` bytes.
+    /// Returns `(chosen_i32_bytes, old_log_prob_f32_bytes)`.
+    fn sample_and_step<'py>(
+        &mut self,
+        py: Python<'py>,
+        indices: Vec<usize>,
+        logits_bytes: &[u8],
+        action_stride: usize,
+        offsets_bytes: &[u8],
+        actions_bytes: &[u8],
+        temperature: f32,
+    ) -> (Bound<'py, PyBytes>, Bound<'py, PyBytes>) {
+        let b = indices.len();
+        let logits_ptr = logits_bytes.as_ptr() as *const f32;
+        let off_ptr = offsets_bytes.as_ptr() as *const u32;
+        let act_ptr = actions_bytes.as_ptr() as *const u16;
+        let inv_t = 1.0f32 / temperature.max(1e-3);
+
+        let mut chosen = vec![-1i32; b];
+        let mut old_lps = vec![0.0f32; b];
+
+        for (k, &gi) in indices.iter().enumerate() {
+            let p0 = unsafe { *off_ptr.add(k) as usize };
+            let p1 = unsafe { *off_ptr.add(k + 1) as usize };
+            let n_acts = p1 - p0;
+            if n_acts == 0 {
+                continue;
+            }
+            let row_base = k * action_stride;
+            let mut max_v = f32::NEG_INFINITY;
+            for j in 0..n_acts {
+                let a = unsafe { *act_ptr.add(p0 + j) as usize };
+                let v = unsafe { *logits_ptr.add(row_base + a) } * inv_t;
+                if v > max_v {
+                    max_v = v;
+                }
+            }
+            let mut sum_e = 0.0f32;
+            for j in 0..n_acts {
+                let a = unsafe { *act_ptr.add(p0 + j) as usize };
+                let raw = (unsafe { *logits_ptr.add(row_base + a) } * inv_t - max_v).clamp(-40.0, 0.0);
+                sum_e += raw.exp();
+            }
+            let log_z = if sum_e > 0.0 && sum_e.is_finite() {
+                sum_e.ln()
+            } else {
+                (n_acts as f32).ln()
+            };
+            let pick = if sum_e > 0.0 && sum_e.is_finite() {
+                let target = self.rng.gen::<f32>() * sum_e;
+                let mut acc = 0.0f32;
+                let mut idx = n_acts - 1;
+                for j in 0..n_acts {
+                    let a = unsafe { *act_ptr.add(p0 + j) as usize };
+                    let raw = (unsafe { *logits_ptr.add(row_base + a) } * inv_t - max_v).clamp(-40.0, 0.0);
+                    acc += raw.exp();
+                    if acc >= target {
+                        idx = j;
+                        break;
+                    }
+                }
+                idx
+            } else {
+                self.rng.gen_range(0..n_acts)
+            };
+            let act_u16 = unsafe { *act_ptr.add(p0 + pick) };
+            let raw_pick = unsafe { *logits_ptr.add(row_base + act_u16 as usize) } * inv_t - max_v;
+            let lp = if sum_e > 0.0 && sum_e.is_finite() {
+                raw_pick - log_z
+            } else {
+                -(n_acts as f32).ln()
+            };
+            chosen[k] = act_u16 as i32;
+            old_lps[k] = lp;
+            self.states[gi].apply_action(act_u16);
+        }
+
+        let ch_bytes = unsafe {
+            std::slice::from_raw_parts(chosen.as_ptr() as *const u8, chosen.len() * 4)
+        };
+        (
+            PyBytes::new(py, ch_bytes),
+            PyBytes::new(py, f32_slice_as_bytes(&old_lps)),
+        )
+    }
+
+    /// Return per-game terminal summary tuples:
+    /// `(phase, win_cause, draw_cause, total_steps, adj_val_p0, adj_val_p1)`.
+    fn game_summaries(&self) -> Vec<(u8, u8, u8, u16, f32, f32)> {
+        self.states
+            .iter()
+            .map(|st| {
+                (
+                    st.phase as u8,
+                    st.win_cause as u8,
+                    st.draw_cause as u8,
+                    st.total_steps,
+                    st.adjudicated_value(0),
+                    st.adjudicated_value(1),
+                )
+            })
+            .collect()
+    }
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ROWS", ROWS)?;
@@ -304,6 +505,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("GLOBAL_FEATURES_V4", GLOBAL_FEATURES_V4)?;
     m.add_class::<PyRulesConfig>()?;
     m.add_class::<PyGameEngine>()?;
+    m.add_class::<PyPgEnvBatch>()?;
     m.add_class::<PyBatchedIsmcts>()?;
     m.add_function(wrap_pyfunction!(generate_teacher_games, m)?)?;
     Ok(())

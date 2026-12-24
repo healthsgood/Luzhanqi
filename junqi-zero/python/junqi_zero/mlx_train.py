@@ -198,7 +198,7 @@ class MlxHybridMuonAdamW:
 class MlxInferenceRunner:
     """Dedicated compiled FP16/FP32 inference mirror bridging MLX GPU <-> Rust BatchedIsmcts."""
 
-    _BATCH_BUCKETS = (16, 32, 64, 128, 256, 512)
+    _BATCH_BUCKETS = (16, 32, 64, 128, 256, 512, 1024)
 
     @classmethod
     def _pad_to_bucket(

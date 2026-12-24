@@ -160,12 +160,9 @@ def collect_pg_rollout(
     iter_seed: int,
     rng: np.random.Generator,
 ) -> tuple[dict[str, np.ndarray], dict[str, float]]:
-    """Plays `cfg.parallel_games` pure 0-search games (mix of self-play & frozen opponent pool)."""
+    """Plays `cfg.parallel_games` pure 0-search games using zero-copy Rust `PgEnvBatch`."""
     n_games = cfg.parallel_games
-    engines = [
-        _core.GameEngine.new_sampled_rules(seed=iter_seed * 10000 + i, max_total_steps=cfg.max_total_steps)
-        for i in range(n_games)
-    ]
+    env = _core.PgEnvBatch(n_games, seed=iter_seed, max_total_steps=cfg.max_total_steps, mutual_draw=False)
 
     # Assign opponent pool index (-1 = self-play, >=0 = index into opp_runners)
     opp_idx: list[int] = []
@@ -178,64 +175,83 @@ def collect_pg_rollout(
             opp_idx.append(-1)
             learner_is_p0.append(True)
 
-    # Per-game, per-slot trajectories of learner turns
-    trajs: list[list[list[tuple[np.ndarray, np.ndarray, list[int], int, float, float]]]] = [
+    # Per-game, per-slot compact trajectory records (zero Python float-list boxing!)
+    trajs: list[list[list[tuple[np.ndarray, np.ndarray, np.ndarray, int, float, float]]]] = [
         [[], []] for _ in range(n_games)
     ]
 
-    active = list(range(n_games))
+    sp_stride = SPATIAL_CHANNELS * NODE_COUNT
+    active = env.active_indices()
     ply = 0
 
     while active:
+        turns = env.current_turns(active)
         learner_grp: list[int] = []
+        learner_turns: list[int] = []
         opp_grps: dict[int, list[int]] = {}
-        for gi in active:
-            turn = engines[gi].current_turn
+        for gi, turn in zip(active, turns):
             oi = opp_idx[gi]
             if oi < 0 or (turn == 0) == learner_is_p0[gi]:
                 learner_grp.append(gi)
+                learner_turns.append(turn)
             else:
                 opp_grps.setdefault(oi, []).append(gi)
 
-        # Learner turns (batched GPU FP16 forward pass)
+        # Learner turns (zero-copy Rust encode -> GPU FP16 forward -> Rust sample+step)
         if learner_grp:
-            sp_np, gl_np, legal_list = _encode_engines([engines[i] for i in learner_grp])
+            b = len(learner_grp)
+            sp_bytes, gl_bytes, off_bytes, act_bytes = env.encode_batch(learner_grp)
+            sp_np = np.frombuffer(sp_bytes, dtype=np.float32).reshape(b, SPATIAL_CHANNELS, NODE_COUNT)
+            gl_np = np.frombuffer(gl_bytes, dtype=np.float32).reshape(b, GLOBAL_FEATURES)
+            offsets = np.frombuffer(off_bytes, dtype=np.uint32)
+            acts_flat = np.frombuffer(act_bytes, dtype=np.uint16)
+
             logits_mx, vals_mx = learner_runner._forward(mx.array(sp_np), mx.array(gl_np))
             mx.eval(logits_mx, vals_mx)
             logits_np = np.asarray(logits_mx, dtype=np.float32)
             vals_np = np.asarray(vals_mx, dtype=np.float32)
+
             temp = cfg.opening_temp if ply < cfg.opening_plies else cfg.sample_temp
-            chosen, old_lps = _sample_actions_from_logits(logits_np, legal_list, temp, rng)
-            for k, gi in enumerate(learner_grp):
-                act = chosen[k]
+            ch_bytes, lp_bytes = env.sample_and_step(
+                learner_grp, logits_np.tobytes(), ACTION_SPACE, off_bytes, act_bytes, temp
+            )
+            chosen = np.frombuffer(ch_bytes, dtype=np.int32)
+            old_lps = np.frombuffer(lp_bytes, dtype=np.float32)
+
+            # Copy per-row views cleanly so each stored trajectory slice stays compact
+            for k in range(b):
+                act = int(chosen[k])
                 if act < 0:
                     continue
-                turn = engines[gi].current_turn
-                trajs[gi][turn].append((sp_np[k], gl_np[k], legal_list[k], act, old_lps[k], float(vals_np[k])))
-                engines[gi].apply_action(act)
+                gi = learner_grp[k]
+                turn = learner_turns[k]
+                p0 = int(offsets[k])
+                p1 = int(offsets[k + 1])
+                trajs[gi][turn].append(
+                    (sp_np[k], gl_np[k], acts_flat[p0:p1], act, float(old_lps[k]), float(vals_np[k]))
+                )
 
-        # Frozen opponent pool turns (no trajectories recorded for opponent)
+        # Frozen opponent pool turns (zero trajectory allocation)
+        o_temp = 0.5 if ply < cfg.opening_plies else 0.35
         for oi, grp in opp_grps.items():
-            sp_np, gl_np, legal_list = _encode_engines([engines[i] for i in grp])
+            b = len(grp)
+            sp_bytes, gl_bytes, off_bytes, act_bytes = env.encode_batch(grp)
+            sp_np = np.frombuffer(sp_bytes, dtype=np.float32).reshape(b, SPATIAL_CHANNELS, NODE_COUNT)
+            gl_np = np.frombuffer(gl_bytes, dtype=np.float32).reshape(b, GLOBAL_FEATURES)
             logits_mx, _ = opp_runners[oi]._forward(mx.array(sp_np), mx.array(gl_np))
             mx.eval(logits_mx)
             logits_np = np.asarray(logits_mx, dtype=np.float32)
-            # Match realistic strong opponent behavior (gentle opening temp, sharp play after)
-            o_temp = 0.5 if ply < cfg.opening_plies else 0.35
-            chosen, _ = _sample_actions_from_logits(logits_np, legal_list, o_temp, rng)
-            for k, gi in enumerate(grp):
-                act = chosen[k]
-                if act >= 0:
-                    engines[gi].apply_action(act)
+            env.sample_and_step(grp, logits_np.tobytes(), ACTION_SPACE, off_bytes, act_bytes, o_temp)
 
-        active = [i for i in active if not engines[i].is_over]
+        active = env.active_indices()
         ply += 1
 
-    # Tally game statistics & pack PPO batch
+    # Tally game statistics & pack compact CSR PPO batch (skips giant 600MB dense legal matrix!)
+    summaries = env.game_summaries()
     sp_list: list[np.ndarray] = []
     gl_list: list[np.ndarray] = []
     act_list: list[int] = []
-    legal_rows: list[list[int]] = []
+    legal_rows: list[np.ndarray] = []
     old_lp_list: list[float] = []
     adv_list: list[float] = []
     ret_list: list[float] = []
@@ -246,48 +262,47 @@ def collect_pg_rollout(
     total_steps_sum = 0
     abs_z_sum = 0.0
     pool_wins = pool_losses = pool_draws = 0
+    z_denom = 0
 
-    for gi, eng in enumerate(engines):
-        total_steps_sum += int(eng.total_steps)
-        if eng.phase in (1, 2):
-            if eng.phase == 1:
+    for gi, (phase, win_cause, draw_cause, total_steps, z0, z1) in enumerate(summaries):
+        total_steps_sum += int(total_steps)
+        if phase in (1, 2):
+            if phase == 1:
                 wins += 1
             else:
                 losses += 1
-            wc = _classify_win(eng)
-            if wc == "flag":
+            if win_cause == 1:
                 win_flag += 1
-            elif wc == "no_mov":
+            elif win_cause == 2:
                 win_no_mov += 1
-            elif wc == "stale":
+            elif win_cause == 3:
                 win_stale += 1
         else:
             draws += 1
-            dc = _classify_draw(eng, cfg.max_total_steps)
-            if dc == "rep":
+            if draw_cause == 1:
                 draw_rep += 1
-            elif dc == "no_cap":
+            elif draw_cause == 2:
                 draw_no_cap += 1
-            elif dc == "step_cap":
-                draw_step_cap += 1
-            else:
+            elif draw_cause == 5:
                 draw_mutual += 1
+            else:
+                draw_step_cap += 1
 
         if opp_idx[gi] >= 0:
             l_slot = 0 if learner_is_p0[gi] else 1
-            if eng.phase in (1, 2):
-                if (eng.phase == 1) == (l_slot == 0):
+            if phase in (1, 2):
+                if (phase == 1) == (l_slot == 0):
                     pool_wins += 1
                 else:
                     pool_losses += 1
             else:
                 pool_draws += 1
 
-        for slot in (0, 1):
+        for slot, z in ((0, float(z0)), (1, float(z1))):
             t_list = trajs[gi][slot]
             if not t_list:
                 continue
-            z = float(eng.adjudicated_value(slot))
+            z_denom += 1
             abs_z_sum += abs(z)
             vals = [step[5] for step in t_list]
             advs, rets = _compute_gae(vals, z, cfg.gamma, cfg.gae_lambda)
@@ -301,25 +316,30 @@ def collect_pg_rollout(
                 ret_list.append(rets[k])
 
     n_samples = len(act_list)
-    legal_mat = np.zeros((n_samples, ACTION_SPACE), dtype=np.bool_)
-    for i, acts in enumerate(legal_rows):
-        legal_mat[i, acts] = True
-
     adv_arr = np.asarray(adv_list, dtype=np.float32)
     if n_samples > 1:
         adv_arr = (adv_arr - float(adv_arr.mean())) / (float(adv_arr.std()) + 1e-6)
 
+    # Compact CSR legal storage (uses ~15MB instead of ~175MB dense bool matrix!)
+    leg_offsets = np.empty((n_samples + 1,), dtype=np.int64)
+    leg_offsets[0] = 0
+    for i, a_row in enumerate(legal_rows):
+        leg_offsets[i + 1] = leg_offsets[i] + a_row.shape[0]
+    leg_acts = np.concatenate(legal_rows, axis=0) if n_samples > 0 else np.zeros((0,), dtype=np.uint16)
+
     batch = {
-        "sp": np.stack(sp_list, axis=0).astype(np.float32, copy=False),
-        "gl": np.stack(gl_list, axis=0).astype(np.float32, copy=False),
-        "legal": legal_mat,
+        "sp": np.stack(sp_list, axis=0).astype(np.float32, copy=False) if n_samples > 0 else np.zeros((0, SPATIAL_CHANNELS, NODE_COUNT), dtype=np.float32),
+        "gl": np.stack(gl_list, axis=0).astype(np.float32, copy=False) if n_samples > 0 else np.zeros((0, GLOBAL_FEATURES), dtype=np.float32),
+        "leg_off": leg_offsets,
+        "leg_act": leg_acts,
         "act": np.asarray(act_list, dtype=np.int32),
         "old_lp": np.asarray(old_lp_list, dtype=np.float32),
         "adv": adv_arr,
         "ret": np.asarray(ret_list, dtype=np.float32),
     }
 
-    z_denom = max(1, sum(1 for gi in range(n_games) for sl in (0, 1) if trajs[gi][sl]))
+    z_denom = max(1, z_denom)
+    _ = sp_stride
     stats = {
         "games": float(n_games),
         "samples": float(n_samples),
@@ -601,36 +621,65 @@ def pg_train_loop(cfg: PGConfig) -> Path:
         steps_done = 0
 
         if n > 0:
+            leg_off = batch["leg_off"]
+            leg_act = batch["leg_act"]
+            legal_buf = np.empty((eff_bs, ACTION_SPACE), dtype=np.bool_)
+            zero_ref = mx.zeros((eff_bs, ACTION_SPACE), dtype=mx.float32) if kl_coef == 0.0 else None
+            pl_acc = mx.array(0.0, dtype=mx.float32)
+            vl_acc = mx.array(0.0, dtype=mx.float32)
+            kl_acc = mx.array(0.0, dtype=mx.float32)
+            ent_acc = mx.array(0.0, dtype=mx.float32)
+            cf_acc = mx.array(0.0, dtype=mx.float32)
+
             for _ep in range(cfg.ppo_epochs):
                 perm = rng.permutation(n)
                 for start in range(0, n, eff_bs):
                     if steps_done >= cfg.max_steps_per_iter * cfg.ppo_epochs:
                         break
                     idx = perm[start : start + eff_bs]
-                    if idx.shape[0] < min(16, eff_bs):
+                    cur_b = idx.shape[0]
+                    if cur_b < min(16, eff_bs):
                         continue
                     sp_mx = mx.array(batch["sp"][idx])
                     gl_mx = mx.array(batch["gl"][idx])
-                    ref_logits, _ = ref_runner._forward(sp_mx, gl_mx)
-                    mx.eval(ref_logits)
+                    # Materialize dense bool mask only for this minibatch (reuses single buffer)
+                    cur_leg = legal_buf[:cur_b]
+                    cur_leg.fill(False)
+                    for row_i, pos_i in enumerate(idx):
+                        p0 = int(leg_off[pos_i])
+                        p1 = int(leg_off[pos_i + 1])
+                        cur_leg[row_i, leg_act[p0:p1]] = True
+
+                    # Skip ref_runner completely in RL-Zero (kl_coef == 0) & avoid extra GPU sync barrier!
+                    if kl_coef == 0.0:
+                        ref_logits = zero_ref[:cur_b] if cur_b < eff_bs else zero_ref
+                    else:
+                        ref_logits, _ = ref_runner._forward(sp_mx, gl_mx)
+
                     pl, vl, kl, ent, cf = compiled_pg_step(
                         sp_mx,
                         gl_mx,
                         ref_logits,
-                        mx.array(batch["legal"][idx]),
+                        mx.array(cur_leg),
                         mx.array(batch["act"][idx]),
                         mx.array(batch["old_lp"][idx]),
                         mx.array(batch["adv"][idx]),
                         mx.array(batch["ret"][idx]),
                         lr_arr,
                     )
-                    mx.eval(pl, vl, kl, ent, cf, model.state, optimizer.state)
-                    pl_sum += float(pl.item())
-                    vl_sum += float(vl.item())
-                    kl_sum += float(kl.item())
-                    ent_sum += float(ent.item())
-                    cf_sum += float(cf.item())
+                    pl_acc = pl_acc + pl
+                    vl_acc = vl_acc + vl
+                    kl_acc = kl_acc + kl
+                    ent_acc = ent_acc + ent
+                    cf_acc = cf_acc + cf
+                    mx.eval(pl_acc, vl_acc, kl_acc, ent_acc, cf_acc, model.state, optimizer.state)
                     steps_done += 1
+
+            pl_sum = float(pl_acc.item())
+            vl_sum = float(vl_acc.item())
+            kl_sum = float(kl_acc.item())
+            ent_sum = float(ent_acc.item())
+            cf_sum = float(cf_acc.item())
 
         tr_sec = time.perf_counter() - t1
         denom = max(1, steps_done)
@@ -682,7 +731,8 @@ def pg_train_loop(cfg: PGConfig) -> Path:
 
         # Explicitly free rollout arrays & clear Metal cache every iter -> flat O(1) memory forever
         del batch
-        gc.collect()
+        if it % max(1, cfg.snapshot_every) == 0 or mx.get_cache_memory() > 1536 * 1024 * 1024:
+            gc.collect()
         mx.clear_cache()
 
         # Periodic fast pure 0-search Arena check vs original anchor checkpoint
