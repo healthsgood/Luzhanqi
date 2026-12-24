@@ -4,11 +4,16 @@ Trains a single compact 0.98M-param `looped_transformer` across multiple loop de
 K ∈ {1, 2, 3, 4, 6} simultaneously, with native bidirectional mutual-draw actions
 (3600=OFFER_DRAW, 3601=ACCEPT_DRAW, 3602=DECLINE_DRAW).
 
-Key improvements over legacy v3 `mlx_pg.py`:
-- Randomizes loop count K per rollout slot & training step so EVERY K forms a smooth ELO ladder.
-- Exact terminal rewards with `MutualAgreement = 0.0` vs `Repetition = -0.35` (real draw theory!).
-- Calls `mx.clear_cache()` and `gc.collect()` every iter with a 2GB cache cap to keep memory flat.
-- Leaves legacy v3 `mlx_pg.py` 100% untouched.
+Upgrades in this revision:
+- Zero-copy Rust `PgEnvBatch(mutual_draw=True)` rollout (~10x faster CPU encoding & sampling).
+- Compact CSR legal-action storage + ping-pong double-buffered masks + 4-step `mx.async_eval` flush.
+- True 3-tier league opponent pool (with zero Metal compile leak):
+    * 50% Self-Play (learner vs learner, random K per slot)
+    * 30% Recent Ring Buffer (fixed-size rolling snapshots reused in-place)
+    * 20% Permanent Milestones (slot 0 = starting anchor + frozen checkpoints)
+          incl. `wildcard_prob` share at low K & high temperature (`wildcard_temp=1.35`)
+          to preserve robustness against chaotic / weak opponents.
+- Reuses battle-tested `_compute_gae` from `mlx_pg.py`; leaves legacy v3 `mlx_pg.py` untouched.
 """
 
 from __future__ import annotations
@@ -29,13 +34,12 @@ import numpy as np
 from . import _core
 from .eval_v4 import _pit_runners_pure
 from .mlx_model import (
-    MlxJunqiZeroNet,
     cast_mlx_params,
     count_mlx_parameters,
     load_pt_into_mlx,
     save_mlx_as_pt,
 )
-from .mlx_pg import _sample_actions_from_logits
+from .mlx_pg import _compute_gae
 from .mlx_train import MlxHybridMuonAdamW, MlxInferenceRunner
 from .model import (
     ACTION_SPACE_V4,
@@ -43,6 +47,11 @@ from .model import (
     NODE_COUNT,
     SPATIAL_CHANNELS,
 )
+
+# Opponent tier tags used inside rollout assignment
+_TIER_SELF = 0
+_TIER_RECENT = 1
+_TIER_MILESTONE = 2
 
 
 @dataclass
@@ -52,9 +61,9 @@ class PGV4Config:
     iterations: int = 80
     parallel_games: int = 256
     max_total_steps: int = 400
-    batch_size: int = 512
+    batch_size: int = 1024
     ppo_epochs: int = 1
-    max_steps_per_iter: int = 96
+    max_steps_per_iter: int = 48
     lr: float = 4e-5
     min_lr_ratio: float = 0.2
     optimizer: str = "muon"
@@ -69,9 +78,17 @@ class PGV4Config:
     opening_temp: float = 1.0
     opening_plies: int = 8
     loop_choices: str = "1,2,3,4,6"
-    opp_pool_prob: float = 0.35
-    opp_pool_size: int = 4
+    # 3-tier league opponent pool (remaining share = self-play = 1 - recent - milestone)
+    recent_pool_prob: float = 0.30
+    recent_pool_size: int = 4
     snapshot_every: int = 15
+    milestone_pool_prob: float = 0.20
+    max_milestones: int = 4
+    milestone_every: int = 30
+    wildcard_prob: float = 0.25  # fraction of milestone-tier games played weak/chaotic
+    wildcard_temp: float = 1.35
+    opp_temp_opening: float = 0.5
+    opp_temp: float = 0.35
     save_every: int = 20
     eval_every: int = 20
     eval_pairs: int = 60
@@ -80,103 +97,194 @@ class PGV4Config:
     bf16_train: bool = True
 
 
-def _encode_v4(engines: list[_core.GameEngine]) -> tuple[np.ndarray, np.ndarray, list[list[int]]]:
-    b = len(engines)
-    sp = np.empty((b, SPATIAL_CHANNELS, NODE_COUNT), dtype=np.float32)
-    gl = np.empty((b, GLOBAL_FEATURES_V4), dtype=np.float32)
-    legal_list: list[list[int]] = []
-    for i, eng in enumerate(engines):
-        s_flat, g_flat = eng.encode_observation_v4(sym=0)
-        sp[i] = np.asarray(s_flat, dtype=np.float32).reshape(SPATIAL_CHANNELS, NODE_COUNT)
-        gl[i] = np.asarray(g_flat, dtype=np.float32)
-        legal_list.append(eng.legal_actions())
-    return sp, gl, legal_list
+class ThreeTierOpponentPool:
+    """Fixed-budget 3-tier league opponent pool with in-place ring reuse (zero compile leak).
+
+    - Tier 1 (`_TIER_SELF`): current learner vs itself.
+    - Tier 2 (`_TIER_RECENT`): ring buffer of up to `recent_pool_size` rolling snapshots.
+    - Tier 3 (`_TIER_MILESTONE`): slot 0 permanently pinned to the starting anchor, plus up to
+      `max_milestones - 1` permanently frozen historical checkpoints. A configurable fraction
+      (`wildcard_prob`) plays weak/chaotic (minimum loop depth K + high `wildcard_temp`).
+    """
+
+    def __init__(self, anchor_runner: Any, cfg: PGV4Config) -> None:
+        self.cfg = cfg
+        self.recent_runners: list[Any] = []
+        self.milestone_runners: list[Any] = [anchor_runner]
+        self._recent_cursor = 0
+
+    def sample_matchup(
+        self,
+        loop_choices: list[int],
+        rng: np.random.Generator,
+    ) -> tuple[int, int, int, bool]:
+        """Return `(tier, runner_idx, opp_k, is_wildcard)` for one rollout game."""
+        u = float(rng.random())
+        rec_p = max(0.0, float(self.cfg.recent_pool_prob))
+        mile_p = max(0.0, float(self.cfg.milestone_pool_prob))
+        if rec_p + mile_p > 0.95:
+            scale = 0.95 / (rec_p + mile_p)
+            rec_p *= scale
+            mile_p *= scale
+
+        # If recent ring is not populated yet (before first snapshot), divert its share to milestones.
+        if u < rec_p and self.recent_runners:
+            idx = int(rng.integers(0, len(self.recent_runners)))
+            k = int(loop_choices[int(rng.integers(0, len(loop_choices)))])
+            return _TIER_RECENT, idx, k, False
+
+        if u < rec_p + mile_p and self.milestone_runners:
+            idx = int(rng.integers(0, len(self.milestone_runners)))
+            is_wild = float(rng.random()) < max(0.0, float(self.cfg.wildcard_prob))
+            if is_wild:
+                # Weak / chaotic wildcard: minimum thinking depth K + high sampling temperature
+                k = int(min(loop_choices))
+            else:
+                k = int(loop_choices[int(rng.integers(0, len(loop_choices)))])
+            return _TIER_MILESTONE, idx, k, is_wild
+
+        return _TIER_SELF, -1, 0, False
+
+    def get_runner(self, tier: int, idx: int) -> Any:
+        if tier == _TIER_RECENT:
+            return self.recent_runners[idx]
+        if tier == _TIER_MILESTONE:
+            return self.milestone_runners[idx]
+        raise ValueError(f"Unexpected opponent tier: {tier}")
+
+    def maybe_update(self, it: int, model: Any, model_cfg: Any, runner_factory: Any | None = None) -> None:
+        """Update rolling recent ring and/or permanently archive a milestone snapshot."""
+        factory = runner_factory or (lambda: MlxInferenceRunner(model_cfg, use_fp16=self.cfg.fp16_rollout))
+
+        # Tier 2: recent rolling ring buffer (in-place overwrite prevents Metal runner leak!)
+        if self.cfg.snapshot_every > 0 and it % self.cfg.snapshot_every == 0 and self.cfg.recent_pool_size > 0:
+            max_rec = max(1, int(self.cfg.recent_pool_size))
+            if len(self.recent_runners) < max_rec:
+                snap = factory()
+                snap.sync_from(model)
+                self.recent_runners.append(snap)
+            else:
+                slot = self._recent_cursor % max_rec
+                self.recent_runners[slot].sync_from(model)
+                self._recent_cursor += 1
+
+        # Tier 3: permanent historical milestones (slot 0 = anchor, never overwritten)
+        if (
+            self.cfg.milestone_every > 0
+            and it % self.cfg.milestone_every == 0
+            and len(self.milestone_runners) < max(1, int(self.cfg.max_milestones))
+        ):
+            snap = factory()
+            snap.sync_from(model)
+            self.milestone_runners.append(snap)
 
 
 def _collect_rollout_v4(
-    learner_runner: MlxInferenceRunner,
-    opp_runners: list[MlxInferenceRunner],
+    learner_runner: Any,
+    opp_pool: ThreeTierOpponentPool,
     cfg: PGV4Config,
     loop_choices: list[int],
     iter_seed: int,
     rng: np.random.Generator,
 ) -> tuple[dict[str, np.ndarray], dict[str, float]]:
+    """Zero-copy Rust `PgEnvBatch(mutual_draw=True)` rollout with 3-tier league & compact CSR masks."""
     n_games = cfg.parallel_games
-    engines = [
-        _core.GameEngine.new_sampled_rules(
-            seed=iter_seed * 10000 + i,
-            max_total_steps=cfg.max_total_steps,
-            mutual_draw=True,
-        )
-        for i in range(n_games)
-    ]
+    env = _core.PgEnvBatch(n_games, seed=iter_seed, max_total_steps=cfg.max_total_steps, mutual_draw=True)
 
+    opp_tier: list[int] = []
     opp_idx: list[int] = []
+    opp_k: list[int] = []
+    opp_wild: list[bool] = []
     learner_is_p0: list[bool] = []
     learner_k: list[int] = []
-    opp_k: list[int] = []
     for i in range(n_games):
         learner_k.append(int(loop_choices[int(rng.integers(0, len(loop_choices)))]))
-        opp_k.append(int(loop_choices[int(rng.integers(0, len(loop_choices)))]))
-        if opp_runners and rng.random() < cfg.opp_pool_prob:
-            opp_idx.append(int(rng.integers(0, len(opp_runners))))
-            learner_is_p0.append(bool((i + iter_seed) % 2 == 0))
-        else:
-            opp_idx.append(-1)
-            learner_is_p0.append(True)
+        tier, idx, ok, is_wild = opp_pool.sample_matchup(loop_choices, rng)
+        opp_tier.append(tier)
+        opp_idx.append(idx)
+        opp_k.append(ok)
+        opp_wild.append(is_wild)
+        learner_is_p0.append(True if tier == _TIER_SELF else bool((i + iter_seed) % 2 == 0))
 
-    trajs: list[list[list[tuple[np.ndarray, np.ndarray, list[int], int, float, float, int]]]] = [
+    trajs: list[list[list[tuple[np.ndarray, np.ndarray, np.ndarray, int, float, float, int]]]] = [
         [[], []] for _ in range(n_games)
     ]
-    active = list(range(n_games))
+    active = env.active_indices()
     ply = 0
 
     while active:
-        learner_by_k: dict[int, list[int]] = {}
-        opp_by_ok: dict[tuple[int, int], list[int]] = {}
-        for gi in active:
-            turn = engines[gi].current_turn
-            oi = opp_idx[gi]
-            if oi < 0 or (turn == 0) == learner_is_p0[gi]:
-                learner_by_k.setdefault(learner_k[gi], []).append(gi)
+        turns = env.current_turns(active)
+        learner_by_k: dict[int, tuple[list[int], list[int]]] = {}
+        # Group opponents by (tier, runner_idx, k, is_wild) for maximally batched GPU calls
+        opp_groups: dict[tuple[int, int, int, bool], list[int]] = {}
+        for gi, turn in zip(active, turns):
+            tr = opp_tier[gi]
+            if tr == _TIER_SELF or (turn == 0) == learner_is_p0[gi]:
+                bucket = learner_by_k.setdefault(learner_k[gi], ([], []))
+                bucket[0].append(gi)
+                bucket[1].append(turn)
             else:
-                opp_by_ok.setdefault((oi, opp_k[gi]), []).append(gi)
+                key = (tr, opp_idx[gi], opp_k[gi], opp_wild[gi])
+                opp_groups.setdefault(key, []).append(gi)
 
-        for k, grp in learner_by_k.items():
-            sp_np, gl_np, legal_list = _encode_v4([engines[i] for i in grp])
+        temp = float(cfg.opening_temp if ply < cfg.opening_plies else cfg.sample_temp)
+        for k, (grp, grp_turns) in learner_by_k.items():
+            b = len(grp)
+            sp_bytes, gl_bytes, off_bytes, act_bytes = env.encode_batch(grp)
+            sp_np = np.frombuffer(sp_bytes, dtype=np.float32).reshape(b, SPATIAL_CHANNELS, NODE_COUNT)
+            gl_np = np.frombuffer(gl_bytes, dtype=np.float32).reshape(b, GLOBAL_FEATURES_V4)
             logits_mx, vals_mx = learner_runner.forward_with_loops(mx.array(sp_np), mx.array(gl_np), k)
             mx.eval(logits_mx, vals_mx)
             logits_np = np.asarray(logits_mx, dtype=np.float32)
             vals_np = np.asarray(vals_mx, dtype=np.float32)
-            temp = cfg.opening_temp if ply < cfg.opening_plies else cfg.sample_temp
-            chosen, old_lps = _sample_actions_from_logits(logits_np, legal_list, temp, rng)
-            for idx_in, gi in enumerate(grp):
-                act = chosen[idx_in]
+            ch_bytes, lp_bytes = env.sample_and_step(
+                grp, logits_np.tobytes(), ACTION_SPACE_V4, off_bytes, act_bytes, temp
+            )
+            chosen = np.frombuffer(ch_bytes, dtype=np.int32)
+            old_lps = np.frombuffer(lp_bytes, dtype=np.float32)
+            offsets = np.frombuffer(off_bytes, dtype=np.uint32)
+            acts_flat = np.frombuffer(act_bytes, dtype=np.uint16)
+            for idx_in in range(b):
+                act = int(chosen[idx_in])
                 if act < 0:
                     continue
-                turn = engines[gi].current_turn
-                trajs[gi][turn].append((sp_np[idx_in], gl_np[idx_in], legal_list[idx_in], act, old_lps[idx_in], float(vals_np[idx_in]), k))
-                engines[gi].apply_action(act)
+                gi = grp[idx_in]
+                p0 = int(offsets[idx_in])
+                p1 = int(offsets[idx_in + 1])
+                trajs[gi][grp_turns[idx_in]].append(
+                    (
+                        sp_np[idx_in],
+                        gl_np[idx_in],
+                        acts_flat[p0:p1],
+                        act,
+                        float(old_lps[idx_in]),
+                        float(vals_np[idx_in]),
+                        k,
+                    )
+                )
 
-        for (oi, k), grp in opp_by_ok.items():
-            sp_np, gl_np, legal_list = _encode_v4([engines[i] for i in grp])
-            logits_mx, _ = opp_runners[oi].forward_with_loops(mx.array(sp_np), mx.array(gl_np), k)
+        std_o_temp = float(cfg.opp_temp_opening if ply < cfg.opening_plies else cfg.opp_temp)
+        wild_temp = float(cfg.wildcard_temp)
+        for (tr, oi, k, is_wild), grp in opp_groups.items():
+            b = len(grp)
+            sp_bytes, gl_bytes, off_bytes, act_bytes = env.encode_batch(grp)
+            sp_np = np.frombuffer(sp_bytes, dtype=np.float32).reshape(b, SPATIAL_CHANNELS, NODE_COUNT)
+            gl_np = np.frombuffer(gl_bytes, dtype=np.float32).reshape(b, GLOBAL_FEATURES_V4)
+            runner = opp_pool.get_runner(tr, oi)
+            logits_mx, _ = runner.forward_with_loops(mx.array(sp_np), mx.array(gl_np), k)
             mx.eval(logits_mx)
             logits_np = np.asarray(logits_mx, dtype=np.float32)
-            o_temp = 0.5 if ply < cfg.opening_plies else 0.35
-            chosen, _ = _sample_actions_from_logits(logits_np, legal_list, o_temp, rng)
-            for idx_in, gi in enumerate(grp):
-                act = chosen[idx_in]
-                if act >= 0:
-                    engines[gi].apply_action(act)
+            o_temp = wild_temp if is_wild else std_o_temp
+            env.sample_and_step(grp, logits_np.tobytes(), ACTION_SPACE_V4, off_bytes, act_bytes, o_temp)
 
-        active = [i for i in active if not engines[i].is_over]
+        active = env.active_indices()
         ply += 1
 
+    summaries = env.game_summaries()
     sp_list: list[np.ndarray] = []
     gl_list: list[np.ndarray] = []
     act_list: list[int] = []
-    legal_rows: list[list[int]] = []
+    legal_rows: list[np.ndarray] = []
     old_lp_list: list[float] = []
     adv_list: list[float] = []
     ret_list: list[float] = []
@@ -184,80 +292,78 @@ def _collect_rollout_v4(
 
     draws = draw_rep = draw_nc = draw_sc = draw_mut = 0
     total_steps_sum = 0
-    pool_w = pool_l = pool_d = 0
+    rec_w = rec_l = rec_d = 0
+    mile_w = mile_l = mile_d = 0
+    wild_games = 0
 
-    for gi, eng in enumerate(engines):
-        total_steps_sum += int(eng.total_steps)
-        if eng.phase == 3:
+    for gi, (phase, _win_cause, draw_cause, total_steps, z0, z1) in enumerate(summaries):
+        total_steps_sum += int(total_steps)
+        if phase not in (1, 2):
             draws += 1
-            dc = int(eng.draw_cause)
-            if dc == 1:
+            if draw_cause == 1:
                 draw_rep += 1
-            elif dc == 2:
+            elif draw_cause == 2:
                 draw_nc += 1
-            elif dc == 5:
+            elif draw_cause == 5:
                 draw_mut += 1
             else:
                 draw_sc += 1
-        if opp_idx[gi] >= 0:
-            if eng.phase == 3:
-                pool_d += 1
-            elif (eng.phase == 1) == learner_is_p0[gi]:
-                pool_w += 1
-            else:
-                pool_l += 1
 
-        for slot in (0, 1):
-            traj = trajs[gi][slot]
-            if not traj:
-                continue
-            z = float(eng.adjudicated_value(slot))
-            t_len = len(traj)
-            advs = np.empty((t_len,), dtype=np.float32)
-            rets = np.empty((t_len,), dtype=np.float32)
-            gae = 0.0
-            next_v = z
-            for t in range(t_len - 1, -1, -1):
-                cur_v = traj[t][5]
-                rew = z if t == t_len - 1 else 0.0
-                if t == t_len - 1:
-                    delta = rew - cur_v
-                    gae = delta
+        tr = opp_tier[gi]
+        if tr == _TIER_RECENT:
+            if phase in (1, 2):
+                if (phase == 1) == learner_is_p0[gi]:
+                    rec_w += 1
                 else:
-                    delta = cfg.gamma * next_v - cur_v
-                    gae = delta + cfg.gamma * cfg.gae_lambda * gae
-                advs[t] = gae
-                rets[t] = z
-                next_v = cur_v
+                    rec_l += 1
+            else:
+                rec_d += 1
+        elif tr == _TIER_MILESTONE:
+            if opp_wild[gi]:
+                wild_games += 1
+            if phase in (1, 2):
+                if (phase == 1) == learner_is_p0[gi]:
+                    mile_w += 1
+                else:
+                    mile_l += 1
+            else:
+                mile_d += 1
 
-            for t in range(t_len):
-                sp_t, gl_t, leg_t, act_t, lp_t, _v_t, k_t = traj[t]
-                sp_list.append(sp_t)
-                gl_list.append(gl_t)
-                act_list.append(act_t)
-                legal_rows.append(leg_t)
-                old_lp_list.append(lp_t)
-                adv_list.append(float(advs[t]))
-                ret_list.append(float(rets[t]))
+        for slot, z in ((0, float(z0)), (1, float(z1))):
+            t_list = trajs[gi][slot]
+            if not t_list:
+                continue
+            vals = [step[5] for step in t_list]
+            advs, rets = _compute_gae(vals, z, cfg.gamma, cfg.gae_lambda)
+            for t, (s_arr, g_arr, acts, act_id, old_lp, _v, k_t) in enumerate(t_list):
+                sp_list.append(s_arr)
+                gl_list.append(g_arr)
+                legal_rows.append(acts)
+                act_list.append(act_id)
+                old_lp_list.append(old_lp)
+                adv_list.append(advs[t])
+                ret_list.append(rets[t])
                 k_list.append(k_t)
 
     n = len(act_list)
     if n == 0:
         return {"act": np.zeros((0,), dtype=np.int32)}, {"games": float(n_games), "samples": 0.0, "avg_len": 0.0}
 
-    legal_arr = np.zeros((n, ACTION_SPACE_V4), dtype=np.bool_)
-    for i, acts in enumerate(legal_rows):
-        legal_arr[i, acts] = True
-
     adv_arr = np.asarray(adv_list, dtype=np.float32)
-    adv_std = float(np.std(adv_arr))
-    if adv_std > 1e-6:
-        adv_arr = (adv_arr - float(np.mean(adv_arr))) / adv_std
+    if n > 1:
+        adv_arr = (adv_arr - float(adv_arr.mean())) / (float(adv_arr.std()) + 1e-6)
+
+    leg_offsets = np.empty((n + 1,), dtype=np.int64)
+    leg_offsets[0] = 0
+    for i, a_row in enumerate(legal_rows):
+        leg_offsets[i + 1] = leg_offsets[i] + a_row.shape[0]
+    leg_acts = np.concatenate(legal_rows, axis=0)
 
     batch = {
-        "sp": np.stack(sp_list, axis=0).astype(np.float32),
-        "gl": np.stack(gl_list, axis=0).astype(np.float32),
-        "legal": legal_arr,
+        "sp": np.stack(sp_list, axis=0).astype(np.float32, copy=False),
+        "gl": np.stack(gl_list, axis=0).astype(np.float32, copy=False),
+        "leg_off": leg_offsets,
+        "leg_act": leg_acts,
         "act": np.asarray(act_list, dtype=np.int32),
         "old_lp": np.asarray(old_lp_list, dtype=np.float32),
         "adv": adv_arr,
@@ -273,9 +379,13 @@ def _collect_rollout_v4(
         "draw_no_cap": float(draw_nc),
         "draw_step_cap": float(draw_sc),
         "draw_mutual": float(draw_mut),
-        "pool_w": float(pool_w),
-        "pool_l": float(pool_l),
-        "pool_d": float(pool_d),
+        "rec_w": float(rec_w),
+        "rec_l": float(rec_l),
+        "rec_d": float(rec_d),
+        "mile_w": float(mile_w),
+        "mile_l": float(mile_l),
+        "mile_d": float(mile_d),
+        "wild_games": float(wild_games),
     }
     return batch, stats
 
@@ -290,91 +400,100 @@ def pg_v4_train_loop(cfg: PGV4Config) -> Path:
 
     model, model_cfg, start_iter = load_pt_into_mlx(cfg.resume)
     assert model_cfg.arch == "looped_transformer", f"Expected looped_transformer, got {model_cfg.arch}"
+    self_p = max(0.0, 1.0 - cfg.recent_pool_prob - cfg.milestone_pool_prob)
     print(
         f"[v4 PG] Loaded {cfg.resume} (iter={start_iter}) | "
         f"{model_cfg.num_prelude}+{model_cfg.num_loop_blocks}xK+{model_cfg.num_postlude} d={model_cfg.channels} "
-        f"| Params={count_mlx_parameters(model):,} | loop_choices={loop_choices} | MUTUAL DRAW ON"
+        f"| Params={count_mlx_parameters(model):,} | loop_choices={loop_choices} | MUTUAL DRAW ON | "
+        f"League={self_p*100:.0f}%/{cfg.recent_pool_prob*100:.0f}%/{cfg.milestone_pool_prob*100:.0f}% "
+        f"(wild={cfg.wildcard_prob*100:.0f}%@T={cfg.wildcard_temp})",
+        flush=True,
     )
 
     optimizer = MlxHybridMuonAdamW(model, kind=cfg.optimizer, weight_decay=cfg.weight_decay)
     learner_runner = MlxInferenceRunner(model_cfg, use_fp16=cfg.fp16_rollout)
     anchor_runner = MlxInferenceRunner(model_cfg, use_fp16=cfg.fp16_rollout)
     anchor_runner.sync_from(model)
-    opp_runners: list[MlxInferenceRunner] = [anchor_runner]
-    pool_write_cursor = 0
+    opp_pool = ThreeTierOpponentPool(anchor_runner, cfg)
     ref_runner = anchor_runner
 
     clip_eps = float(cfg.clip_eps)
     val_coef = float(cfg.value_coef)
     kl_coef = float(cfg.kl_coef)
     ent_coef = float(cfg.entropy_coef)
+    use_bf16 = bool(cfg.bf16_train)
     compile_state = [model.state, optimizer.state]
     step_fn_by_k: dict[int, Any] = {}
+
+    def compute_ppo_loss_v4(
+        logits: mx.array,
+        pred_v: mx.array,
+        ref_logits: mx.array,
+        legal_m: mx.array,
+        act_idx: mx.array,
+        old_lp: mx.array,
+        adv: mx.array,
+        ret: mx.array,
+    ) -> tuple[mx.array, tuple[mx.array, mx.array, mx.array, mx.array, mx.array]]:
+        l32 = logits.astype(mx.float32)
+        v32 = pred_v.astype(mx.float32)
+        rl32 = mx.stop_gradient(ref_logits.astype(mx.float32))
+
+        neg_inf = mx.array(-1e9, dtype=mx.float32)
+        ml = mx.where(legal_m, l32, neg_inf)
+        lp = ml - mx.logsumexp(ml, axis=-1, keepdims=True)
+        probs = mx.exp(lp)
+
+        mrl = mx.where(legal_m, rl32, neg_inf)
+        rlp = mrl - mx.logsumexp(mrl, axis=-1, keepdims=True)
+
+        new_lp = mx.take_along_axis(lp, act_idx[:, None], axis=-1).squeeze(-1)
+        ratio = mx.exp(mx.clip(new_lp - old_lp, -10.0, 10.0))
+        clipped = mx.clip(ratio, 1.0 - clip_eps, 1.0 + clip_eps)
+        pol_loss = -mx.mean(mx.minimum(ratio * adv, clipped * adv))
+        clip_frac = mx.mean((mx.abs(ratio - 1.0) > clip_eps).astype(mx.float32))
+
+        zero = mx.array(0.0, dtype=mx.float32)
+        safe_lp = mx.maximum(lp, -40.0)
+        safe_rlp = mx.maximum(rlp, -40.0)
+        kl_ref = mx.mean(mx.sum(mx.where(legal_m, probs * (safe_lp - safe_rlp), zero), axis=-1))
+        entropy = -mx.mean(mx.sum(mx.where(legal_m, probs * safe_lp, zero), axis=-1))
+        val_loss = mx.mean((v32 - ret) ** 2)
+        total = pol_loss + val_coef * val_loss + kl_coef * kl_ref - ent_coef * entropy
+        return total, (pol_loss, val_loss, kl_ref, entropy, clip_frac)
 
     def get_step_fn(k: int) -> Any:
         fn = step_fn_by_k.get(k)
         if fn is not None:
             return fn
 
-        def loss_fn_bf16(
-            fp32_params: Any,
-            sp_b: mx.array,
-            gl_b: mx.array,
-            ref_logits: mx.array,
-            legal_m: mx.array,
-            act_idx: mx.array,
-            old_lp: mx.array,
-            adv: mx.array,
-            ret: mx.array,
-        ) -> tuple[mx.array, tuple[mx.array, mx.array, mx.array, mx.array, mx.array]]:
-            model.update(cast_mlx_params(fp32_params, mx.bfloat16))
-            logits, pred_v = model(sp_b.astype(mx.bfloat16), gl_b.astype(mx.bfloat16), num_loops=k)
-            l32 = logits.astype(mx.float32)
-            v32 = pred_v.astype(mx.float32)
-            rl32 = mx.stop_gradient(ref_logits.astype(mx.float32))
+        if use_bf16:
+            def loss_fn_bf16(fp32_params, sp_b, gl_b, ref_logits, legal_m, act_idx, old_lp, adv, ret):
+                model.update(cast_mlx_params(fp32_params, mx.bfloat16))
+                logits, pred_v = model(sp_b.astype(mx.bfloat16), gl_b.astype(mx.bfloat16), num_loops=k)
+                return compute_ppo_loss_v4(logits, pred_v, ref_logits, legal_m, act_idx, old_lp, adv, ret)
 
-            neg_inf = mx.array(-1e9, dtype=mx.float32)
-            ml = mx.where(legal_m, l32, neg_inf)
-            lp = ml - mx.logsumexp(ml, axis=-1, keepdims=True)
-            probs = mx.exp(lp)
+            vg = mx.value_and_grad(loss_fn_bf16, argnums=0)
 
-            mrl = mx.where(legal_m, rl32, neg_inf)
-            rlp = mrl - mx.logsumexp(mrl, axis=-1, keepdims=True)
+            @partial(mx.compile, inputs=compile_state, outputs=compile_state)
+            def _step(sp_b, gl_b, ref_logits, legal_m, act_idx, old_lp, adv, ret, lr_arr):
+                fp32_params = model.trainable_parameters()
+                (_tot, metrics), grads = vg(fp32_params, sp_b, gl_b, ref_logits, legal_m, act_idx, old_lp, adv, ret)
+                model.update(fp32_params)
+                optimizer.apply_gradients(grads, model, lr_arr)
+                return metrics
+        else:
+            def loss_fn_fp32(model_ref, sp_b, gl_b, ref_logits, legal_m, act_idx, old_lp, adv, ret):
+                logits, pred_v = model_ref(sp_b, gl_b, num_loops=k)
+                return compute_ppo_loss_v4(logits, pred_v, ref_logits, legal_m, act_idx, old_lp, adv, ret)
 
-            new_lp = mx.take_along_axis(lp, act_idx[:, None], axis=-1).squeeze(-1)
-            ratio = mx.exp(mx.clip(new_lp - old_lp, -10.0, 10.0))
-            clipped = mx.clip(ratio, 1.0 - clip_eps, 1.0 + clip_eps)
-            pol_loss = -mx.mean(mx.minimum(ratio * adv, clipped * adv))
-            clip_frac = mx.mean((mx.abs(ratio - 1.0) > clip_eps).astype(mx.float32))
+            vg = mx.value_and_grad(loss_fn_fp32, argnums=0)
 
-            zero = mx.array(0.0, dtype=mx.float32)
-            safe_lp = mx.maximum(lp, -40.0)
-            safe_rlp = mx.maximum(rlp, -40.0)
-            kl_ref = mx.mean(mx.sum(mx.where(legal_m, probs * (safe_lp - safe_rlp), zero), axis=-1))
-            entropy = -mx.mean(mx.sum(mx.where(legal_m, probs * safe_lp, zero), axis=-1))
-            val_loss = mx.mean((v32 - ret) ** 2)
-            total = pol_loss + val_coef * val_loss + kl_coef * kl_ref - ent_coef * entropy
-            return total, (pol_loss, val_loss, kl_ref, entropy, clip_frac)
-
-        vg = mx.value_and_grad(loss_fn_bf16, argnums=0)
-
-        @partial(mx.compile, inputs=compile_state, outputs=compile_state)
-        def _step(
-            sp_b: mx.array,
-            gl_b: mx.array,
-            ref_logits: mx.array,
-            legal_m: mx.array,
-            act_idx: mx.array,
-            old_lp: mx.array,
-            adv: mx.array,
-            ret: mx.array,
-            lr_arr: mx.array,
-        ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array]:
-            fp32_params = model.trainable_parameters()
-            (_tot, metrics), grads = vg(fp32_params, sp_b, gl_b, ref_logits, legal_m, act_idx, old_lp, adv, ret)
-            model.update(fp32_params)
-            optimizer.apply_gradients(grads, model, lr_arr)
-            return metrics
+            @partial(mx.compile, inputs=compile_state, outputs=compile_state)
+            def _step(sp_b, gl_b, ref_logits, legal_m, act_idx, old_lp, adv, ret, lr_arr):
+                (_tot, metrics), grads = vg(model, sp_b, gl_b, ref_logits, legal_m, act_idx, old_lp, adv, ret)
+                optimizer.apply_gradients(grads, model, lr_arr)
+                return metrics
 
         step_fn_by_k[k] = _step
         return _step
@@ -400,7 +519,7 @@ def pg_v4_train_loop(cfg: PGV4Config) -> Path:
         learner_runner.sync_from(model)
 
         t0 = time.perf_counter()
-        batch, stats = _collect_rollout_v4(learner_runner, opp_runners, cfg, loop_choices, cfg.seed + it, rng)
+        batch, stats = _collect_rollout_v4(learner_runner, opp_pool, cfg, loop_choices, cfg.seed + it, rng)
         roll_sec = time.perf_counter() - t0
         total_games += int(stats["games"])
 
@@ -410,41 +529,90 @@ def pg_v4_train_loop(cfg: PGV4Config) -> Path:
         steps_done = 0
 
         if n > 0:
-            # Group by K so every compiled step runs cleanly with its matched rollout loop depth!
+            leg_off = batch["leg_off"]
+            leg_act = batch["leg_act"]
+            sp_all = batch["sp"]
+            gl_all = batch["gl"]
+            act_all = batch["act"]
+            olp_all = batch["old_lp"]
+            adv_all = batch["adv"]
+            ret_all = batch["ret"]
             k_arr = batch["k"]
-            chunks: list[tuple[int, np.ndarray]] = []
-            for k in loop_choices:
-                idxs = np.nonzero(k_arr == k)[0]
-                rng.shuffle(idxs)
-                for start in range(0, idxs.shape[0], cfg.batch_size):
-                    sub = idxs[start : start + cfg.batch_size]
-                    if sub.shape[0] >= 16:
-                        chunks.append((k, sub))
-            rng.shuffle(chunks)
 
-            for k, idx in chunks[: cfg.max_steps_per_iter * cfg.ppo_epochs]:
-                sp_mx = mx.array(batch["sp"][idx])
-                gl_mx = mx.array(batch["gl"][idx])
-                ref_logits, _ = ref_runner.forward_with_loops(sp_mx, gl_mx, k)
-                mx.eval(ref_logits)
-                pl, vl, kl, ent, cf = get_step_fn(k)(
-                    sp_mx,
-                    gl_mx,
-                    ref_logits,
-                    mx.array(batch["legal"][idx]),
-                    mx.array(batch["act"][idx]),
-                    mx.array(batch["old_lp"][idx]),
-                    mx.array(batch["adv"][idx]),
-                    mx.array(batch["ret"][idx]),
-                    lr_arr,
-                )
-                mx.eval(pl, vl, kl, ent, cf, model.state, optimizer.state)
-                pl_s += float(pl.item())
-                vl_s += float(vl.item())
-                kl_s += float(kl.item())
-                ent_s += float(ent.item())
-                cf_s += float(cf.item())
-                steps_done += 1
+            chunks: list[tuple[int, np.ndarray]] = []
+            for _ep in range(cfg.ppo_epochs):
+                for k in loop_choices:
+                    idxs = np.nonzero(k_arr == k)[0]
+                    rng.shuffle(idxs)
+                    for start in range(0, idxs.shape[0], cfg.batch_size):
+                        sub = idxs[start : start + cfg.batch_size]
+                        if sub.shape[0] >= 16:
+                            chunks.append((k, sub))
+            rng.shuffle(chunks)
+            chunks = chunks[: cfg.max_steps_per_iter * cfg.ppo_epochs]
+
+            if chunks:
+                eff_bs = max(int(sub.shape[0]) for _, sub in chunks)
+                legal_bufs = [
+                    np.empty((eff_bs, ACTION_SPACE_V4), dtype=np.bool_),
+                    np.empty((eff_bs, ACTION_SPACE_V4), dtype=np.bool_),
+                ]
+                zero_ref = mx.zeros((eff_bs, ACTION_SPACE_V4), dtype=mx.float32) if kl_coef == 0.0 else None
+                pl_acc = mx.array(0.0, dtype=mx.float32)
+                vl_acc = mx.array(0.0, dtype=mx.float32)
+                kl_acc = mx.array(0.0, dtype=mx.float32)
+                ent_acc = mx.array(0.0, dtype=mx.float32)
+                cf_acc = mx.array(0.0, dtype=mx.float32)
+
+                def _prep(slot_i: int, idx: np.ndarray) -> tuple[mx.array, ...]:
+                    cur_b = idx.shape[0]
+                    cur_leg = legal_bufs[slot_i & 1][:cur_b]
+                    cur_leg.fill(False)
+                    for row_i, pos_i in enumerate(idx):
+                        p0 = int(leg_off[pos_i])
+                        p1 = int(leg_off[pos_i + 1])
+                        cur_leg[row_i, leg_act[p0:p1]] = True
+                    return (
+                        mx.array(sp_all[idx]),
+                        mx.array(gl_all[idx]),
+                        mx.array(cur_leg),
+                        mx.array(act_all[idx]),
+                        mx.array(olp_all[idx]),
+                        mx.array(adv_all[idx]),
+                        mx.array(ret_all[idx]),
+                    )
+
+                cur_pkg = _prep(0, chunks[0][1])
+                for si, (k, _idx) in enumerate(chunks):
+                    sp_mx, gl_mx, leg_mx, act_mx, olp_mx, adv_mx, ret_mx = cur_pkg
+                    if kl_coef == 0.0:
+                        cur_b = int(sp_mx.shape[0])
+                        ref_logits = zero_ref[:cur_b] if cur_b < eff_bs else zero_ref
+                    else:
+                        ref_logits, _ = ref_runner.forward_with_loops(sp_mx, gl_mx, k)
+
+                    pl, vl, kl, ent, cf = get_step_fn(k)(
+                        sp_mx, gl_mx, ref_logits, leg_mx, act_mx, olp_mx, adv_mx, ret_mx, lr_arr
+                    )
+                    pl_acc = pl_acc + pl
+                    vl_acc = vl_acc + vl
+                    kl_acc = kl_acc + kl
+                    ent_acc = ent_acc + ent
+                    cf_acc = cf_acc + cf
+                    mx.async_eval(pl_acc, vl_acc, kl_acc, ent_acc, cf_acc, model.state, optimizer.state)
+                    steps_done += 1
+                    # Keep at most 4 steps in-flight so RSS/Metal memory stays tightly bounded.
+                    if (si + 1) % 4 == 0:
+                        mx.eval(pl_acc, vl_acc, kl_acc, ent_acc, cf_acc, model.state, optimizer.state)
+                    if si + 1 < len(chunks):
+                        cur_pkg = _prep(si + 1, chunks[si + 1][1])
+
+                mx.eval(pl_acc, vl_acc, kl_acc, ent_acc, cf_acc, model.state, optimizer.state)
+                pl_s = float(pl_acc.item())
+                vl_s = float(vl_acc.item())
+                kl_s = float(kl_acc.item())
+                ent_s = float(ent_acc.item())
+                cf_s = float(cf_acc.item())
 
         tr_sec = time.perf_counter() - t1
         denom = max(1, steps_done)
@@ -456,7 +624,9 @@ def pg_v4_train_loop(cfg: PGV4Config) -> Path:
             f"D={int(stats['draws'])}[r={int(stats['draw_rep'])},nc={int(stats['draw_no_cap'])},sc={int(stats['draw_step_cap'])},mut={int(stats['draw_mutual'])}]) | "
             f"tr={tr_sec:.1f}s ({steps_done}st) | lr={cur_lr:.2e} | pol={pl_s/denom:+.4f} val={vl_s/denom:.4f} "
             f"kl={kl_s/denom:.4f} ent={ent_s/denom:.3f} clip={cf_s/denom:.2f} | "
-            f"vsPool={int(stats['pool_w'])}/{int(stats['pool_l'])}/{int(stats['pool_d'])} | mem={mem_mb:.0f}MB | {gph:.0f} g/h",
+            f"vsRec={int(stats['rec_w'])}/{int(stats['rec_l'])}/{int(stats['rec_d'])} "
+            f"vsMile={int(stats['mile_w'])}/{int(stats['mile_l'])}/{int(stats['mile_d'])}(w={int(stats['wild_games'])}) | "
+            f"mem={mem_mb:.0f}MB | {gph:.0f} g/h",
             flush=True,
         )
 
@@ -464,20 +634,11 @@ def pg_v4_train_loop(cfg: PGV4Config) -> Path:
         if it % cfg.save_every == 0 or it == cfg.iterations:
             save_mlx_as_pt(model, model_cfg, start_iter + it, run_path / f"ckpt_{it:04d}.pt", extra={"pg_v4_config": asdict(cfg)})
 
-        if cfg.snapshot_every > 0 and it % cfg.snapshot_every == 0:
-            max_pool = max(2, cfg.opp_pool_size)
-            if len(opp_runners) < max_pool:
-                snap = MlxInferenceRunner(model_cfg, use_fp16=cfg.fp16_rollout)
-                snap.sync_from(model)
-                opp_runners.append(snap)
-            else:
-                ring_len = max_pool - 1
-                target_slot = 1 + (pool_write_cursor % ring_len)
-                opp_runners[target_slot].sync_from(model)
-                pool_write_cursor += 1
+        opp_pool.maybe_update(it, model, model_cfg)
 
         del batch
-        gc.collect()
+        if it % max(1, cfg.snapshot_every) == 0 or mx.get_cache_memory() > 1536 * 1024 * 1024:
+            gc.collect()
         mx.clear_cache()
 
         if cfg.eval_every > 0 and (it % cfg.eval_every == 0 or it == cfg.iterations):
@@ -504,9 +665,9 @@ def parse_args() -> PGV4Config:
     p.add_argument("--iterations", type=int, default=80)
     p.add_argument("--parallel-games", type=int, default=256)
     p.add_argument("--max-total-steps", type=int, default=400)
-    p.add_argument("--batch-size", type=int, default=512)
+    p.add_argument("--batch-size", type=int, default=1024)
     p.add_argument("--ppo-epochs", type=int, default=1)
-    p.add_argument("--max-steps-per-iter", type=int, default=96)
+    p.add_argument("--max-steps-per-iter", type=int, default=48)
     p.add_argument("--lr", type=float, default=4e-5)
     p.add_argument("--min-lr-ratio", type=float, default=0.2)
     p.add_argument("--optimizer", choices=["muon", "adamw"], default="muon")
@@ -521,9 +682,17 @@ def parse_args() -> PGV4Config:
     p.add_argument("--opening-temp", type=float, default=1.0)
     p.add_argument("--opening-plies", type=int, default=8)
     p.add_argument("--loop-choices", default="1,2,3,4,6")
-    p.add_argument("--opp-pool-prob", type=float, default=0.35)
-    p.add_argument("--opp-pool-size", type=int, default=4)
+    # 3-tier league opponent pool
+    p.add_argument("--recent-pool-prob", type=float, default=0.30)
+    p.add_argument("--recent-pool-size", type=int, default=4)
     p.add_argument("--snapshot-every", type=int, default=15)
+    p.add_argument("--milestone-pool-prob", type=float, default=0.20)
+    p.add_argument("--max-milestones", type=int, default=4)
+    p.add_argument("--milestone-every", type=int, default=30)
+    p.add_argument("--wildcard-prob", type=float, default=0.25)
+    p.add_argument("--wildcard-temp", type=float, default=1.35)
+    p.add_argument("--opp-temp-opening", type=float, default=0.5)
+    p.add_argument("--opp-temp", type=float, default=0.35)
     p.add_argument("--save-every", type=int, default=20)
     p.add_argument("--eval-every", type=int, default=20)
     p.add_argument("--eval-pairs", type=int, default=60)
@@ -554,9 +723,16 @@ def parse_args() -> PGV4Config:
         opening_temp=args.opening_temp,
         opening_plies=args.opening_plies,
         loop_choices=args.loop_choices,
-        opp_pool_prob=args.opp_pool_prob,
-        opp_pool_size=args.opp_pool_size,
+        recent_pool_prob=args.recent_pool_prob,
+        recent_pool_size=args.recent_pool_size,
         snapshot_every=args.snapshot_every,
+        milestone_pool_prob=args.milestone_pool_prob,
+        max_milestones=args.max_milestones,
+        milestone_every=args.milestone_every,
+        wildcard_prob=args.wildcard_prob,
+        wildcard_temp=args.wildcard_temp,
+        opp_temp_opening=args.opp_temp_opening,
+        opp_temp=args.opp_temp,
         save_every=args.save_every,
         eval_every=args.eval_every,
         eval_pairs=args.eval_pairs,
