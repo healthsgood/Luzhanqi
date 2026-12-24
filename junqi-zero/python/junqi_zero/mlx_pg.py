@@ -48,7 +48,11 @@ from .model import (
 
 @dataclass
 class PGConfig:
-    resume: str
+    resume: str = ""
+    init_random: bool = False
+    channels: int = 128
+    num_blocks: int = 8
+    num_heads: int = 8
     run_dir: str = "runs/m3max_tf_v3_pg"
     iterations: int = 120
     parallel_games: int = 256
@@ -411,12 +415,30 @@ def pg_train_loop(cfg: PGConfig) -> Path:
     # Cap MLX Metal allocator cache to prevent unbounded growth & macOS swap thrashing on long runs.
     mx.set_cache_limit(2 * 1024 * 1024 * 1024)
 
-    model, model_cfg, start_iter = load_pt_into_mlx(cfg.resume)
-    print(
-        f"[Junqi-Zero PG] Loaded anchor from {cfg.resume} (source iter={start_iter}) | "
-        f"Arch={model_cfg.arch} ({model_cfg.num_blocks}L d={model_cfg.channels} H={model_cfg.num_heads}) | "
-        f"Params={count_mlx_parameters(model):,} | Slots={cfg.parallel_games} | PURE 0-SEARCH PPO"
-    )
+    if cfg.init_random:
+        model_cfg = ModelConfig(
+            arch="transformer",
+            channels=cfg.channels,
+            num_blocks=cfg.num_blocks,
+            num_heads=cfg.num_heads,
+        )
+        model = MlxJunqiZeroNet(model_cfg)
+        mx.eval(model.parameters())
+        start_iter = 0
+        print(
+            f"[Junqi-Zero PG] Initialized RANDOM RL-Zero model | "
+            f"Arch={model_cfg.arch} ({model_cfg.num_blocks}L d={model_cfg.channels} H={model_cfg.num_heads}) | "
+            f"Params={count_mlx_parameters(model):,} | Slots={cfg.parallel_games} | PURE RL-ZERO PPO"
+        )
+    else:
+        if not cfg.resume:
+            raise ValueError("Provide --resume <ckpt.pt> or pass --init-random for pure RL-Zero.")
+        model, model_cfg, start_iter = load_pt_into_mlx(cfg.resume)
+        print(
+            f"[Junqi-Zero PG] Loaded anchor from {cfg.resume} (source iter={start_iter}) | "
+            f"Arch={model_cfg.arch} ({model_cfg.num_blocks}L d={model_cfg.channels} H={model_cfg.num_heads}) | "
+            f"Params={count_mlx_parameters(model):,} | Slots={cfg.parallel_games} | PURE 0-SEARCH PPO"
+        )
 
     optimizer = MlxHybridMuonAdamW(model, kind=cfg.optimizer, weight_decay=cfg.weight_decay)
     learner_runner = MlxInferenceRunner(model_cfg, use_fp16=cfg.fp16_rollout)
@@ -685,7 +707,11 @@ def pg_train_loop(cfg: PGConfig) -> Path:
 
 def parse_pg_args() -> PGConfig:
     p = argparse.ArgumentParser(description="Pure 0-Search Transformer PPO Self-Evolution (MLX)")
-    p.add_argument("--resume", required=True, help="Starting .pt checkpoint (also used as KL anchor)")
+    p.add_argument("--resume", default="", help="Starting .pt checkpoint (also used as KL anchor)")
+    p.add_argument("--init-random", action="store_true", help="Start from pure random weights (RL-Zero; pair with --kl-coef 0)")
+    p.add_argument("--channels", type=int, default=128)
+    p.add_argument("--num-blocks", type=int, default=8)
+    p.add_argument("--num-heads", type=int, default=8)
     p.add_argument("--run-dir", default="runs/m3max_tf_v3_pg")
     p.add_argument("--iterations", type=int, default=120)
     p.add_argument("--parallel-games", type=int, default=256)
@@ -718,6 +744,10 @@ def parse_pg_args() -> PGConfig:
     args = p.parse_args()
     return PGConfig(
         resume=args.resume,
+        init_random=args.init_random,
+        channels=args.channels,
+        num_blocks=args.num_blocks,
+        num_heads=args.num_heads,
         run_dir=args.run_dir,
         iterations=args.iterations,
         parallel_games=args.parallel_games,
