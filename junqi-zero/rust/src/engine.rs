@@ -4,8 +4,15 @@ use rand::Rng;
 use crate::graph::{BoardGraph, NodeType, COLS, NODE_COUNT, ROWS};
 
 pub const ACTION_SPACE: usize = NODE_COUNT * NODE_COUNT; // 3600 (from * 60 + to; from == to => Flip)
+pub const ACTION_OFFER_DRAW: u16 = ACTION_SPACE as u16; // 3600
+pub const ACTION_ACCEPT_DRAW: u16 = (ACTION_SPACE + 1) as u16; // 3601
+pub const ACTION_DECLINE_DRAW: u16 = (ACTION_SPACE + 2) as u16; // 3602
+pub const ACTION_SPACE_V4: usize = ACTION_SPACE + 3; // 3603
 pub const SPATIAL_CHANNELS: usize = 34;
 pub const GLOBAL_FEATURES: usize = 32;
+pub const GLOBAL_FEATURES_V4: usize = 35;
+pub const DRAW_OFFER_MIN_STEPS: u16 = 20;
+pub const DRAW_COOLDOWN_STEPS: u8 = 16;
 
 pub const STANDARD_COUNTS: [u8; 12] = [
     1, // Flag = 0
@@ -58,6 +65,7 @@ pub enum DrawCause {
     NoCaptureLimit = 2,
     MaxTotalSteps = 3,
     MutualElimination = 4,
+    MutualAgreement = 5,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -109,6 +117,9 @@ pub struct RulesConfig {
     pub max_total_steps: u16,
     /// Optional training cutoff for consecutive non-capture steps (0 = disabled; e.g. 90 in training prevents 360-step idle loops)
     pub max_no_capture_steps: u16,
+    /// Enable true native bidirectional mutual draw actions (3600=Offer, 3601=Accept, 3602=Decline).
+    /// Defaults to false so legacy v3 checkpoints stay 100% bit-identical.
+    pub mutual_draw_enabled: bool,
 }
 
 impl Default for RulesConfig {
@@ -120,6 +131,7 @@ impl Default for RulesConfig {
             draw_70_enabled: false,
             max_total_steps: 400,
             max_no_capture_steps: 0,
+            mutual_draw_enabled: false,
         }
     }
 }
@@ -136,6 +148,7 @@ impl RulesConfig {
                 draw_70_enabled: false,
                 max_total_steps,
                 max_no_capture_steps: 90,
+                mutual_draw_enabled: false,
             }
         } else {
             let draw_70 = rng.gen_bool(0.5);
@@ -146,8 +159,15 @@ impl RulesConfig {
                 draw_70_enabled: draw_70,
                 max_total_steps,
                 max_no_capture_steps: if draw_70 { 70 } else { 90 },
+                mutual_draw_enabled: false,
             }
         }
+    }
+
+    pub fn sample_for_training_v4<R: Rng>(rng: &mut R, max_total_steps: u16) -> Self {
+        let mut r = Self::sample_for_training(rng, max_total_steps);
+        r.mutual_draw_enabled = true;
+        r
     }
 }
 
@@ -172,6 +192,10 @@ pub struct GameState {
     pub dead_counts: [[u8; 12]; 2],
     /// Recent quiet-position hashes since last capture/flip for fast 3-fold repetition detection
     pub recent_hashes: Vec<u64>,
+    /// Player slot (0 or 1) with an active unanswered draw offer, if any.
+    pub pending_draw_from: Option<u8>,
+    /// Board plies remaining before another draw offer is allowed after a decline.
+    pub draw_cooldown: u8,
 }
 
 impl GameState {
@@ -222,7 +246,18 @@ impl GameState {
             last_to_node: None,
             dead_counts: [[0; 12]; 2],
             recent_hashes: Vec::with_capacity(32),
+            pending_draw_from: None,
+            draw_cooldown: 0,
         }
+    }
+
+    #[inline]
+    pub fn can_offer_draw(&self) -> bool {
+        self.rules.mutual_draw_enabled
+            && self.phase == GamePhase::Playing
+            && self.pending_draw_from.is_none()
+            && self.total_steps >= DRAW_OFFER_MIN_STEPS
+            && self.draw_cooldown == 0
     }
 
     /// Fast deterministic hash of the public board state + current turn (for 3-fold repetition detection).
@@ -430,6 +465,11 @@ impl GameState {
         if self.phase != GamePhase::Playing {
             return actions;
         }
+        if self.pending_draw_from.is_some() {
+            actions.push(ACTION_ACCEPT_DRAW);
+            actions.push(ACTION_DECLINE_DRAW);
+            return actions;
+        }
         let graph = BoardGraph::global();
         let actor_side = self.current_side();
 
@@ -457,12 +497,46 @@ impl GameState {
                 actions.push((from * NODE_COUNT + to) as u16);
             }
         }
+        if self.can_offer_draw() {
+            actions.push(ACTION_OFFER_DRAW);
+        }
         actions
     }
 
-    /// Execute a legal action ID (`from * 60 + to`). Returns false if illegal.
+    /// Execute a legal action ID (`0..3599` board move/flip, or `3600..3602` mutual draw action).
     pub fn apply_action(&mut self, action_id: u16) -> bool {
-        if self.phase != GamePhase::Playing || (action_id as usize) >= ACTION_SPACE {
+        if self.phase != GamePhase::Playing {
+            return false;
+        }
+        // Handle pending draw response turn (meta-action: does NOT advance step/cooldown counters).
+        if let Some(offerer) = self.pending_draw_from {
+            match action_id {
+                ACTION_ACCEPT_DRAW => {
+                    self.pending_draw_from = None;
+                    self.phase = GamePhase::Draw;
+                    self.draw_cause = DrawCause::MutualAgreement;
+                    self.draw_initiator = offerer;
+                    return true;
+                }
+                ACTION_DECLINE_DRAW => {
+                    self.pending_draw_from = None;
+                    self.draw_cooldown = DRAW_COOLDOWN_STEPS;
+                    // Return control to the offerer so they make their actual board move.
+                    self.current_turn = offerer;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        if action_id == ACTION_OFFER_DRAW {
+            if !self.can_offer_draw() {
+                return false;
+            }
+            self.pending_draw_from = Some(self.current_turn);
+            self.current_turn = 1 - self.current_turn;
+            return true;
+        }
+        if (action_id as usize) >= ACTION_SPACE {
             return false;
         }
         let from = (action_id as usize) / NODE_COUNT;
@@ -573,6 +647,9 @@ impl GameState {
             }
         }
 
+        if self.draw_cooldown > 0 {
+            self.draw_cooldown -= 1;
+        }
         self.current_turn = 1 - self.current_turn;
         if self.phase == GamePhase::Playing {
             self.evaluate_end_conditions();
@@ -722,7 +799,7 @@ impl GameState {
                     // Leading side gets -0.05 (still worse than fighting to win!), losing side gets down to -0.45
                     (0.20 * adv - 0.12).clamp(-0.45, -0.05)
                 }
-                DrawCause::MutualElimination => 0.0,
+                DrawCause::MutualElimination | DrawCause::MutualAgreement => 0.0,
                 DrawCause::MaxTotalSteps | DrawCause::None => {
                     let adv = self.public_advantage_tanh(perspective_slot);
                     (0.60 * adv - 0.08).clamp(-0.68, 0.52)
@@ -828,8 +905,19 @@ impl GameState {
         let _ = (ROWS, COLS);
     }
 
+    /// v4 observation encoding with 3 extra mutual-draw control features (`global[32..35]`).
+    pub fn encode_observation_v4(&self, sym: u8, spatial_out: &mut [f32], global_out: &mut [f32]) {
+        self.encode_observation(sym, spatial_out, &mut global_out[..GLOBAL_FEATURES]);
+        global_out[32] = if self.pending_draw_from.is_some() { 1.0 } else { 0.0 };
+        global_out[33] = if self.can_offer_draw() { 1.0 } else { 0.0 };
+        global_out[34] = (self.draw_cooldown as f32 / DRAW_COOLDOWN_STEPS as f32).min(1.0);
+    }
+
     #[inline]
     pub fn sym_action(action_id: u16, sym: u8) -> u16 {
+        if (action_id as usize) >= ACTION_SPACE {
+            return action_id;
+        }
         let from = (action_id as usize) / NODE_COUNT;
         let to = (action_id as usize) % NODE_COUNT;
         let sf = BoardGraph::sym_node(from, sym);

@@ -217,19 +217,21 @@ function parseValueInfoElemType(bytes: Uint8Array): number {
   return 0;
 }
 
-function parseNodeProto(bytes: Uint8Array): { inputs: string[]; name: string; opType: string } {
+function parseNodeProto(bytes: Uint8Array): { inputs: string[]; outputs: string[]; name: string; opType: string } {
   const r = new ProtoReader(bytes);
   const inputs: string[] = [];
+  const outputs: string[] = [];
   let name = '';
   let opType = '';
   while (r.hasMore) {
     const { field, wire } = r.readTag();
     if (field === 1 && wire === 2) inputs.push(r.readString());
+    else if (field === 2 && wire === 2) outputs.push(r.readString());
     else if (field === 3 && wire === 2) name = r.readString();
     else if (field === 4 && wire === 2) opType = r.readString();
     else r.skip(wire);
   }
-  return { inputs, name, opType };
+  return { inputs, outputs, name, opType };
 }
 
 export function parseOnnxGraph(buffer: ArrayBuffer): ParsedOnnxGraph {
@@ -249,7 +251,7 @@ export function parseOnnxGraph(buffer: ArrayBuffer): ParsedOnnxGraph {
   }
 
   const initializers = new Map<string, ParsedTensor>();
-  const rawNodes: Array<{ inputs: string[]; name: string; opType: string }> = [];
+  const rawNodes: Array<{ inputs: string[]; outputs: string[]; name: string; opType: string }> = [];
   let inputIsFp16 = false;
   let sawInputType = false;
 
@@ -269,6 +271,24 @@ export function parseOnnxGraph(buffer: ArrayBuffer): ParsedOnnxGraph {
       }
     } else {
       gr.skip(wire);
+    }
+  }
+
+  // Resolve Identity aliases emitted by PyTorch ONNX exporter for shared/unfolded weights (e.g. norm weights)
+  let aliased = true;
+  while (aliased) {
+    aliased = false;
+    for (const n of rawNodes) {
+      if (
+        n.opType === 'Identity' &&
+        n.inputs.length >= 1 &&
+        n.outputs.length >= 1 &&
+        !initializers.has(n.outputs[0]) &&
+        initializers.has(n.inputs[0])
+      ) {
+        initializers.set(n.outputs[0], initializers.get(n.inputs[0])!);
+        aliased = true;
+      }
     }
   }
 
@@ -510,6 +530,11 @@ function rmsNormVec(
  */
 export class JunqiTransformer {
   public readonly isFp16: boolean;
+  public readonly isLooped: boolean;
+  public readonly globalFeatures: number;
+  public readonly actionSpace: number;
+  public readonly maxLoops: number;
+  public readonly hasDrawHead: boolean;
   public readonly dModel: number;
   public readonly numBlocks: number;
   public readonly numHeads: number;
@@ -519,6 +544,8 @@ export class JunqiTransformer {
   public readonly polDim: number;
   public readonly policyEmbedDim: number;
   public readonly valNodeDim: number;
+  private activeLoops: number;
+  private readonly loopInjectScale: number;
 
   private readonly attnScale: number;
   private readonly policyScale: number;
@@ -529,6 +556,10 @@ export class JunqiTransformer {
   private readonly posEmb: Float32Array;
   private readonly globalToStem: LinearLayer;
   private readonly blocks: TransformerBlockWeights[];
+  private readonly inBlocks: TransformerBlockWeights[];
+  private readonly loopBlocks: TransformerBlockWeights[];
+  private readonly outBlocks: TransformerBlockWeights[];
+  private readonly loopStepEmb: Float32Array | null;
   private readonly finalNorm: Float32Array;
 
   private readonly polProj: LinearLayer;
@@ -543,18 +574,21 @@ export class JunqiTransformer {
   private readonly valNode: LinearLayer;
   private readonly valFc0: LinearLayer;
   private readonly valFc2: LinearLayer;
+  private readonly drawHead: LinearLayer | null;
 
   // Reusable zero-GC scratch buffers (single-sample forward pass)
   private readonly tokenInBuf: Float32Array;
   private readonly glInBuf: Float32Array;
   private readonly glTmp: Float32Array;
   private readonly g: Float32Array;
+  private readonly gK: Float32Array;
   private readonly gStem: Float32Array;
   private readonly g1: Float32Array;
   private readonly b1: Float32Array;
   private readonly g2: Float32Array;
   private readonly b2: Float32Array;
   private readonly x: Float32Array;
+  private readonly x0: Float32Array;
   private readonly h: Float32Array;
   private readonly adalnOut: Float32Array;
   private readonly qkv: Float32Array;
@@ -576,6 +610,7 @@ export class JunqiTransformer {
   private readonly valCat: Float32Array;
   private readonly valHidden: Float32Array;
   private readonly valScalar: Float32Array;
+  private readonly drawBuf: Float32Array;
 
   constructor(buffer: ArrayBuffer) {
     const graph = parseOnnxGraph(buffer);
@@ -617,6 +652,7 @@ export class JunqiTransformer {
 
     this.globalEnc0 = getGemm('global_encoder.0');
     this.globalEnc2 = getGemm('global_encoder.2');
+    this.globalFeatures = this.globalEnc0.inDim;
     this.globalHidden = this.globalEnc2.outDim;
 
     this.tokenIn = getMatMulLinear('/token_in/MatMul', 'token_in.weight', 'token_in.bias');
@@ -627,51 +663,80 @@ export class JunqiTransformer {
     }
     this.globalToStem = getGemm('global_to_stem');
 
-    // Count transformer blocks dynamically (supports 8L, 12L, etc.)
-    let numBlocks = 0;
-    while (graph.initializers.has(`blocks.${numBlocks}.norm1.weight`)) {
-      numBlocks++;
-    }
-    if (numBlocks === 0) {
-      throw new Error('未检测到 Transformer blocks（目前内置引擎仅支持 arch="transformer"）');
-    }
-    this.numBlocks = numBlocks;
-
-    const firstRelBias = getInit('blocks.0.rel_bias.weight');
-    this.numHeads = firstRelBias.dims[1];
-    this.headDim = this.dModel / this.numHeads;
-    if (!Number.isInteger(this.headDim)) {
-      throw new Error(`dModel=${this.dModel} 无法被 numHeads=${this.numHeads} 整除`);
-    }
-    this.attnScale = 1 / Math.sqrt(this.headDim);
-
-    this.blocks = [];
-    for (let l = 0; l < numBlocks; l++) {
-      const p = `blocks.${l}`;
-      const rb = getInit(`${p}.rel_bias.weight`).data;
-      const relBiasExpanded = new Float32Array(this.numHeads * NEURAL_NODES * NEURAL_NODES);
-      for (let h = 0; h < this.numHeads; h++) {
-        const hBase = h * NEURAL_NODES * NEURAL_NODES;
-        for (let i = 0; i < NEURAL_NODES * NEURAL_NODES; i++) {
-          relBiasExpanded[hBase + i] = rb[relIdx[i] * this.numHeads + h];
+    const loadBlockGroup = (groupName: string, numHeads: number): TransformerBlockWeights[] => {
+      const out: TransformerBlockWeights[] = [];
+      let l = 0;
+      while (graph.initializers.has(`${groupName}.${l}.norm1.weight`)) {
+        const p = `${groupName}.${l}`;
+        const rb = getInit(`${p}.rel_bias.weight`).data;
+        const relBiasExpanded = new Float32Array(numHeads * NEURAL_NODES * NEURAL_NODES);
+        for (let h = 0; h < numHeads; h++) {
+          const hBase = h * NEURAL_NODES * NEURAL_NODES;
+          for (let i = 0; i < NEURAL_NODES * NEURAL_NODES; i++) {
+            relBiasExpanded[hBase + i] = rb[relIdx[i] * numHeads + h];
+          }
         }
+        out.push({
+          norm1: getInit(`${p}.norm1.weight`).data,
+          qkv: getMatMulLinear(`/${p}/qkv/MatMul`, `${p}.qkv.weight`),
+          qNorm: getInit(`${p}.q_norm.weight`).data,
+          kNorm: getInit(`${p}.k_norm.weight`).data,
+          proj: getMatMulLinear(`/${p}/proj/MatMul`, `${p}.proj.weight`),
+          relBiasExpanded,
+          norm2: getInit(`${p}.norm2.weight`).data,
+          wGate: getMatMulLinear(`/${p}/ffn/w_gate/MatMul`, `${p}.ffn.w_gate.weight`),
+          wUp: getMatMulLinear(`/${p}/ffn/w_up/MatMul`, `${p}.ffn.w_up.weight`),
+          wDown: getMatMulLinear(`/${p}/ffn/w_down/MatMul`, `${p}.ffn.w_down.weight`),
+          adaln: getGemm(`${p}.adaln`)
+        });
+        l++;
       }
+      return out;
+    };
 
-      this.blocks.push({
-        norm1: getInit(`${p}.norm1.weight`).data,
-        qkv: getMatMulLinear(`/${p}/qkv/MatMul`, `${p}.qkv.weight`),
-        qNorm: getInit(`${p}.q_norm.weight`).data,
-        kNorm: getInit(`${p}.k_norm.weight`).data,
-        proj: getMatMulLinear(`/${p}/proj/MatMul`, `${p}.proj.weight`),
-        relBiasExpanded,
-        norm2: getInit(`${p}.norm2.weight`).data,
-        wGate: getMatMulLinear(`/${p}/ffn/w_gate/MatMul`, `${p}.ffn.w_gate.weight`),
-        wUp: getMatMulLinear(`/${p}/ffn/w_up/MatMul`, `${p}.ffn.w_up.weight`),
-        wDown: getMatMulLinear(`/${p}/ffn/w_down/MatMul`, `${p}.ffn.w_down.weight`),
-        adaln: getGemm(`${p}.adaln`)
-      });
+    const isLooped = graph.initializers.has('loop_blocks.0.norm1.weight');
+    this.isLooped = isLooped;
+    this.loopInjectScale = 0.25;
+
+    if (isLooped) {
+      const firstRelBias = getInit('loop_blocks.0.rel_bias.weight');
+      this.numHeads = firstRelBias.dims[1];
+      this.headDim = this.dModel / this.numHeads;
+      if (!Number.isInteger(this.headDim)) {
+        throw new Error(`dModel=${this.dModel} 无法被 numHeads=${this.numHeads} 整除`);
+      }
+      this.attnScale = 1 / Math.sqrt(this.headDim);
+      this.blocks = [];
+      this.inBlocks = loadBlockGroup('in_blocks', this.numHeads);
+      this.loopBlocks = loadBlockGroup('loop_blocks', this.numHeads);
+      this.outBlocks = loadBlockGroup('out_blocks', this.numHeads);
+      const lse = getInit('loop_step_emb.weight');
+      this.loopStepEmb = lse.data;
+      this.maxLoops = lse.dims[0];
+      this.activeLoops = Math.min(3, this.maxLoops);
+      this.numBlocks = this.inBlocks.length + this.loopBlocks.length + this.outBlocks.length;
+      this.ffnHidden = this.loopBlocks[0].wGate.outDim;
+    } else {
+      if (!graph.initializers.has('blocks.0.norm1.weight')) {
+        throw new Error('未检测到 Transformer blocks（目前内置引擎支持 transformer 与 looped_transformer）');
+      }
+      const firstRelBias = getInit('blocks.0.rel_bias.weight');
+      this.numHeads = firstRelBias.dims[1];
+      this.headDim = this.dModel / this.numHeads;
+      if (!Number.isInteger(this.headDim)) {
+        throw new Error(`dModel=${this.dModel} 无法被 numHeads=${this.numHeads} 整除`);
+      }
+      this.attnScale = 1 / Math.sqrt(this.headDim);
+      this.blocks = loadBlockGroup('blocks', this.numHeads);
+      this.inBlocks = [];
+      this.loopBlocks = [];
+      this.outBlocks = [];
+      this.loopStepEmb = null;
+      this.maxLoops = 1;
+      this.activeLoops = 1;
+      this.numBlocks = this.blocks.length;
+      this.ffnHidden = this.blocks[0].wGate.outDim;
     }
-    this.ffnHidden = this.blocks[0].wGate.outDim;
     this.finalNorm = getInit('final_norm.weight').data;
 
     this.polProj = getMatMulLinear('/pol_proj/pol_proj.0/MatMul', 'pol_proj.0.weight', 'pol_proj.0.bias');
@@ -697,20 +762,25 @@ export class JunqiTransformer {
     this.valNodeDim = this.valNode.outDim;
     this.valFc0 = getGemm('val_fc.0');
     this.valFc2 = getGemm('val_fc.2');
+    this.hasDrawHead = graph.initializers.has('draw_head.weight');
+    this.drawHead = this.hasDrawHead ? getGemm('draw_head') : null;
+    this.actionSpace = this.hasDrawHead ? NEURAL_ACTION_SPACE + 3 : NEURAL_ACTION_SPACE;
 
     // Allocate reusable scratch buffers
     const N = NEURAL_NODES;
     const D = this.dModel;
     this.tokenInBuf = new Float32Array(N * NEURAL_SPATIAL_CHANNELS);
-    this.glInBuf = new Float32Array(NEURAL_GLOBAL_FEATURES);
+    this.glInBuf = new Float32Array(this.globalFeatures);
     this.glTmp = new Float32Array(this.globalHidden);
     this.g = new Float32Array(this.globalHidden);
+    this.gK = new Float32Array(this.globalHidden);
     this.gStem = new Float32Array(D);
     this.g1 = new Float32Array(D);
     this.b1 = new Float32Array(D);
     this.g2 = new Float32Array(D);
     this.b2 = new Float32Array(D);
     this.x = new Float32Array(N * D);
+    this.x0 = new Float32Array(N * D);
     this.h = new Float32Array(N * D);
     this.adalnOut = new Float32Array(D * 4);
     this.qkv = new Float32Array(N * D * 3);
@@ -732,14 +802,24 @@ export class JunqiTransformer {
     this.valCat = new Float32Array(N * this.valNodeDim + this.globalHidden);
     this.valHidden = new Float32Array(this.valFc0.outDim);
     this.valScalar = new Float32Array(1);
+    this.drawBuf = new Float32Array(3);
   }
 
-  evaluate(batchSize: number, spatial: Float32Array, globalFeats: Float32Array): NeuralEvalOutput {
-    const policyLogits = new Float32Array(batchSize * NEURAL_ACTION_SPACE);
+  /** Set runtime loop count K (native adaptive difficulty slider for v4 looped_transformer models). */
+  setLoops(loops: number): void {
+    this.activeLoops = Math.max(1, Math.min(this.maxLoops, Math.round(loops)));
+  }
+
+  evaluate(batchSize: number, spatial: Float32Array, globalFeats: Float32Array, loopsOverride?: number): NeuralEvalOutput {
+    const outStride = this.actionSpace;
+    const policyLogits = new Float32Array(batchSize * outStride);
     const values = new Float32Array(batchSize);
+    const effLoops = this.isLooped
+      ? Math.max(1, Math.min(this.maxLoops, Math.round(loopsOverride ?? this.activeLoops)))
+      : 1;
 
     const spStride = NEURAL_SPATIAL_CHANNELS * NEURAL_ROWS * NEURAL_COLS;
-    const glStride = NEURAL_GLOBAL_FEATURES;
+    const glStride = this.globalFeatures;
     const tokenInBuf = this.tokenInBuf;
     const glInBuf = this.glInBuf;
 
@@ -762,8 +842,9 @@ export class JunqiTransformer {
       this.forwardSingle(
         tokenInBuf,
         glInBuf,
+        effLoops,
         policyLogits,
-        b * NEURAL_ACTION_SPACE,
+        b * outStride,
         values,
         b
       );
@@ -772,9 +853,108 @@ export class JunqiTransformer {
     return { policyLogits, values };
   }
 
+  private runBlock(blk: TransformerBlockWeights, gCond: Float32Array): void {
+    const N = NEURAL_NODES;
+    const D = this.dModel;
+    const H = this.numHeads;
+    const hd = this.headDim;
+    const qkvStride = D * 3;
+    const nSq = N * N;
+    const g1 = this.g1;
+    const b1 = this.b1;
+    const g2 = this.g2;
+    const b2 = this.b2;
+
+    // AdaLN-Zero conditioning
+    linearVec(gCond, 0, blk.adaln, this.adalnOut, 0);
+    for (let d = 0; d < D; d++) {
+      g1[d] = 1 + 0.25 * Math.tanh(this.adalnOut[d]);
+      b1[d] = 0.25 * this.adalnOut[D + d];
+      g2[d] = 1 + 0.25 * Math.tanh(this.adalnOut[2 * D + d]);
+      b2[d] = 0.25 * this.adalnOut[3 * D + d];
+    }
+
+    // Pre-RMSNorm + AdaLN modulation
+    for (let n = 0; n < N; n++) {
+      const base = n * D;
+      rmsNormVec(this.x, base, blk.norm1, D, this.h, base);
+      for (let d = 0; d < D; d++) this.h[base + d] = this.h[base + d] * g1[d] + b1[d];
+    }
+
+    // QKV projection + QK-Norm -> (H, N, hd)
+    linearBatch(this.h, N, blk.qkv, this.qkv);
+    for (let n = 0; n < N; n++) {
+      const srcBase = n * qkvStride;
+      for (let hh = 0; hh < H; hh++) {
+        const dstOff = (hh * N + n) * hd;
+        const qSrc = srcBase + hh * hd;
+        const kSrc = srcBase + D + hh * hd;
+        const vSrc = srcBase + 2 * D + hh * hd;
+        rmsNormVec(this.qkv, qSrc, blk.qNorm, hd, this.q, dstOff);
+        rmsNormVec(this.qkv, kSrc, blk.kNorm, hd, this.k, dstOff);
+        for (let d = 0; d < hd; d++) this.v[dstOff + d] = this.qkv[vSrc + d];
+      }
+    }
+
+    // Multi-head graph-biased self-attention
+    this.attnOut.fill(0);
+    const rb = blk.relBiasExpanded;
+    for (let hh = 0; hh < H; hh++) {
+      const headOff = hh * N * hd;
+      const rbHead = hh * nSq;
+      for (let i = 0; i < N; i++) {
+        const qOff = headOff + i * hd;
+        const rbRow = rbHead + i * N;
+        let maxS = -Infinity;
+        for (let j = 0; j < N; j++) {
+          const kOff = headOff + j * hd;
+          let dot = 0;
+          for (let d = 0; d < hd; d++) dot += this.q[qOff + d] * this.k[kOff + d];
+          const s = dot * this.attnScale + rb[rbRow + j];
+          this.scores[j] = s;
+          if (s > maxS) maxS = s;
+        }
+        let sumExp = 0;
+        for (let j = 0; j < N; j++) {
+          const e = Math.exp(this.scores[j] - maxS);
+          this.scores[j] = e;
+          sumExp += e;
+        }
+        const invSum = 1 / sumExp;
+        const outBase = i * D + hh * hd;
+        for (let j = 0; j < N; j++) {
+          const w = this.scores[j] * invSum;
+          const vOff = headOff + j * hd;
+          for (let d = 0; d < hd; d++) this.attnOut[outBase + d] += w * this.v[vOff + d];
+        }
+      }
+    }
+
+    // Attention residual
+    linearBatch(this.attnOut, N, blk.proj, this.projOut);
+    for (let i = 0; i < N * D; i++) this.x[i] += this.projOut[i];
+
+    // FFN Pre-RMSNorm + AdaLN modulation
+    for (let n = 0; n < N; n++) {
+      const base = n * D;
+      rmsNormVec(this.x, base, blk.norm2, D, this.h, base);
+      for (let d = 0; d < D; d++) this.h[base + d] = this.h[base + d] * g2[d] + b2[d];
+    }
+
+    // SwiGLU FFN + residual
+    linearBatch(this.h, N, blk.wGate, this.gateBuf);
+    linearBatch(this.h, N, blk.wUp, this.upBuf);
+    for (let i = 0; i < N * this.ffnHidden; i++) {
+      this.gateBuf[i] = silu(this.gateBuf[i]) * this.upBuf[i];
+    }
+    linearBatch(this.gateBuf, N, blk.wDown, this.ffnOut);
+    for (let i = 0; i < N * D; i++) this.x[i] += this.ffnOut[i];
+  }
+
   private forwardSingle(
     tokensRaw: Float32Array,
     globalRaw: Float32Array,
+    effLoops: number,
     policyOut: Float32Array,
     polOutOff: number,
     valOut: Float32Array,
@@ -782,8 +962,6 @@ export class JunqiTransformer {
   ): void {
     const N = NEURAL_NODES;
     const D = this.dModel;
-    const H = this.numHeads;
-    const hd = this.headDim;
 
     // 1. Global encoder MLP
     linearVec(globalRaw, 0, this.globalEnc0, this.glTmp, 0);
@@ -801,101 +979,30 @@ export class JunqiTransformer {
       }
     }
 
-    // 3. Graph-biased Transformer blocks
-    const g1 = this.g1;
-    const b1 = this.b1;
-    const g2 = this.g2;
-    const b2 = this.b2;
-    const qkvStride = D * 3;
-    const nSq = N * N;
-
-    for (let l = 0; l < this.numBlocks; l++) {
-      const blk = this.blocks[l];
-
-      // AdaLN-Zero conditioning
-      linearVec(this.g, 0, blk.adaln, this.adalnOut, 0);
-      for (let d = 0; d < D; d++) {
-        g1[d] = 1 + 0.25 * Math.tanh(this.adalnOut[d]);
-        b1[d] = 0.25 * this.adalnOut[D + d];
-        g2[d] = 1 + 0.25 * Math.tanh(this.adalnOut[2 * D + d]);
-        b2[d] = 0.25 * this.adalnOut[3 * D + d];
+    // 3. Transformer trunk (legacy sequential v3 OR recurrent looped v4)
+    if (this.isLooped) {
+      for (let l = 0; l < this.inBlocks.length; l++) {
+        this.runBlock(this.inBlocks[l], this.g);
       }
-
-      // Pre-RMSNorm + AdaLN modulation
-      for (let n = 0; n < N; n++) {
-        const base = n * D;
-        rmsNormVec(this.x, base, blk.norm1, D, this.h, base);
-        for (let d = 0; d < D; d++) this.h[base + d] = this.h[base + d] * g1[d] + b1[d];
-      }
-
-      // QKV projection + QK-Norm -> (H, N, hd)
-      linearBatch(this.h, N, blk.qkv, this.qkv);
-      for (let n = 0; n < N; n++) {
-        const srcBase = n * qkvStride;
-        for (let hh = 0; hh < H; hh++) {
-          const dstOff = (hh * N + n) * hd;
-          const qSrc = srcBase + hh * hd;
-          const kSrc = srcBase + D + hh * hd;
-          const vSrc = srcBase + 2 * D + hh * hd;
-          rmsNormVec(this.qkv, qSrc, blk.qNorm, hd, this.q, dstOff);
-          rmsNormVec(this.qkv, kSrc, blk.kNorm, hd, this.k, dstOff);
-          for (let d = 0; d < hd; d++) this.v[dstOff + d] = this.qkv[vSrc + d];
+      this.x0.set(this.x);
+      const lse = this.loopStepEmb!;
+      const gh = this.globalHidden;
+      const inj = this.loopInjectScale;
+      for (let k = 0; k < effLoops; k++) {
+        const embOff = k * gh;
+        for (let i = 0; i < gh; i++) this.gK[i] = this.g[i] + lse[embOff + i];
+        for (let i = 0; i < N * D; i++) this.x[i] += inj * this.x0[i];
+        for (let l = 0; l < this.loopBlocks.length; l++) {
+          this.runBlock(this.loopBlocks[l], this.gK);
         }
       }
-
-      // Multi-head graph-biased self-attention
-      this.attnOut.fill(0);
-      const rb = blk.relBiasExpanded;
-      for (let hh = 0; hh < H; hh++) {
-        const headOff = hh * N * hd;
-        const rbHead = hh * nSq;
-        for (let i = 0; i < N; i++) {
-          const qOff = headOff + i * hd;
-          const rbRow = rbHead + i * N;
-          let maxS = -Infinity;
-          for (let j = 0; j < N; j++) {
-            const kOff = headOff + j * hd;
-            let dot = 0;
-            for (let d = 0; d < hd; d++) dot += this.q[qOff + d] * this.k[kOff + d];
-            const s = dot * this.attnScale + rb[rbRow + j];
-            this.scores[j] = s;
-            if (s > maxS) maxS = s;
-          }
-          let sumExp = 0;
-          for (let j = 0; j < N; j++) {
-            const e = Math.exp(this.scores[j] - maxS);
-            this.scores[j] = e;
-            sumExp += e;
-          }
-          const invSum = 1 / sumExp;
-          const outBase = i * D + hh * hd;
-          for (let j = 0; j < N; j++) {
-            const w = this.scores[j] * invSum;
-            const vOff = headOff + j * hd;
-            for (let d = 0; d < hd; d++) this.attnOut[outBase + d] += w * this.v[vOff + d];
-          }
-        }
+      for (let l = 0; l < this.outBlocks.length; l++) {
+        this.runBlock(this.outBlocks[l], this.g);
       }
-
-      // Attention residual
-      linearBatch(this.attnOut, N, blk.proj, this.projOut);
-      for (let i = 0; i < N * D; i++) this.x[i] += this.projOut[i];
-
-      // FFN Pre-RMSNorm + AdaLN modulation
-      for (let n = 0; n < N; n++) {
-        const base = n * D;
-        rmsNormVec(this.x, base, blk.norm2, D, this.h, base);
-        for (let d = 0; d < D; d++) this.h[base + d] = this.h[base + d] * g2[d] + b2[d];
+    } else {
+      for (let l = 0; l < this.blocks.length; l++) {
+        this.runBlock(this.blocks[l], this.g);
       }
-
-      // SwiGLU FFN + residual
-      linearBatch(this.h, N, blk.wGate, this.gateBuf);
-      linearBatch(this.h, N, blk.wUp, this.upBuf);
-      for (let i = 0; i < N * this.ffnHidden; i++) {
-        this.gateBuf[i] = silu(this.gateBuf[i]) * this.upBuf[i];
-      }
-      linearBatch(this.gateBuf, N, blk.wDown, this.ffnOut);
-      for (let i = 0; i < N * D; i++) this.x[i] += this.ffnOut[i];
     }
 
     // 4. Final RMSNorm
@@ -941,5 +1048,11 @@ export class JunqiTransformer {
     for (let i = 0; i < this.valHidden.length; i++) this.valHidden[i] = silu(this.valHidden[i]);
     linearVec(this.valHidden, 0, this.valFc2, this.valScalar, 0);
     valOut[valOutIdx] = Math.tanh(this.valScalar[0]);
+    if (this.drawHead) {
+      linearVec(this.valHidden, 0, this.drawHead, this.drawBuf, 0);
+      policyOut[polOutOff + NEURAL_ACTION_SPACE] = this.drawBuf[0];
+      policyOut[polOutOff + NEURAL_ACTION_SPACE + 1] = this.drawBuf[1];
+      policyOut[polOutOff + NEURAL_ACTION_SPACE + 2] = this.drawBuf[2];
+    }
   }
 }

@@ -30,7 +30,9 @@ fn bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
 }
 
 use crate::engine::{
-    GamePhase, GameState, RulesConfig, ACTION_SPACE, GLOBAL_FEATURES, SPATIAL_CHANNELS,
+    GamePhase, GameState, RulesConfig, ACTION_ACCEPT_DRAW, ACTION_DECLINE_DRAW,
+    ACTION_OFFER_DRAW, ACTION_SPACE, ACTION_SPACE_V4, GLOBAL_FEATURES, GLOBAL_FEATURES_V4,
+    SPATIAL_CHANNELS,
 };
 use crate::graph::{COLS, NODE_COUNT, ROWS};
 use crate::mcts::BatchedIsmcts;
@@ -45,7 +47,7 @@ pub struct PyRulesConfig {
 #[pymethods]
 impl PyRulesConfig {
     #[new]
-    #[pyo3(signature = (mine_is_smallest=true, flag_is_smallest=true, hq_allow_attack=false, draw_70_enabled=false, max_total_steps=400, max_no_capture_steps=0))]
+    #[pyo3(signature = (mine_is_smallest=true, flag_is_smallest=true, hq_allow_attack=false, draw_70_enabled=false, max_total_steps=400, max_no_capture_steps=0, mutual_draw_enabled=false))]
     fn new(
         mine_is_smallest: bool,
         flag_is_smallest: bool,
@@ -53,6 +55,7 @@ impl PyRulesConfig {
         draw_70_enabled: bool,
         max_total_steps: u16,
         max_no_capture_steps: u16,
+        mutual_draw_enabled: bool,
     ) -> Self {
         Self {
             inner: RulesConfig {
@@ -62,6 +65,7 @@ impl PyRulesConfig {
                 draw_70_enabled,
                 max_total_steps,
                 max_no_capture_steps,
+                mutual_draw_enabled,
             },
         }
     }
@@ -76,6 +80,8 @@ impl PyRulesConfig {
     fn draw_70_enabled(&self) -> bool { self.inner.draw_70_enabled }
     #[getter]
     fn max_total_steps(&self) -> u16 { self.inner.max_total_steps }
+    #[getter]
+    fn mutual_draw_enabled(&self) -> bool { self.inner.mutual_draw_enabled }
 }
 
 #[pyclass(name = "GameEngine")]
@@ -97,10 +103,14 @@ impl PyGameEngine {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (seed, max_total_steps=400))]
-    fn new_sampled_rules(seed: u64, max_total_steps: u16) -> Self {
+    #[pyo3(signature = (seed, max_total_steps=400, mutual_draw=false))]
+    fn new_sampled_rules(seed: u64, max_total_steps: u16, mutual_draw: bool) -> Self {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
-        let r = RulesConfig::sample_for_training(&mut rng, max_total_steps);
+        let r = if mutual_draw {
+            RulesConfig::sample_for_training_v4(&mut rng, max_total_steps)
+        } else {
+            RulesConfig::sample_for_training(&mut rng, max_total_steps)
+        };
         Self {
             state: GameState::new_random(r, &mut rng),
         }
@@ -120,6 +130,14 @@ impl PyGameEngine {
     fn total_steps(&self) -> u16 { self.state.total_steps }
     #[getter]
     fn steps_since_capture(&self) -> u16 { self.state.steps_since_capture }
+    #[getter]
+    fn has_pending_draw(&self) -> bool { self.state.pending_draw_from.is_some() }
+    #[getter]
+    fn can_offer_draw(&self) -> bool { self.state.can_offer_draw() }
+    #[getter]
+    fn draw_cooldown(&self) -> u8 { self.state.draw_cooldown }
+    #[getter]
+    fn mutual_draw_enabled(&self) -> bool { self.state.rules.mutual_draw_enabled }
 
     fn legal_actions(&self) -> Vec<u16> {
         self.state.legal_actions()
@@ -144,6 +162,15 @@ impl PyGameEngine {
         let mut sp = vec![0.0f32; SPATIAL_CHANNELS * NODE_COUNT];
         let mut gl = vec![0.0f32; GLOBAL_FEATURES];
         self.state.encode_observation(sym, &mut sp, &mut gl);
+        (sp, gl)
+    }
+
+    /// Encode v4 canonical observation including 3 mutual-draw global features (`global_flat[35]`).
+    #[pyo3(signature = (sym=0))]
+    fn encode_observation_v4(&self, sym: u8) -> (Vec<f32>, Vec<f32>) {
+        let mut sp = vec![0.0f32; SPATIAL_CHANNELS * NODE_COUNT];
+        let mut gl = vec![0.0f32; GLOBAL_FEATURES_V4];
+        self.state.encode_observation_v4(sym, &mut sp, &mut gl);
         (sp, gl)
     }
 
@@ -268,8 +295,13 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("COLS", COLS)?;
     m.add("NODE_COUNT", NODE_COUNT)?;
     m.add("ACTION_SPACE", ACTION_SPACE)?;
+    m.add("ACTION_OFFER_DRAW", ACTION_OFFER_DRAW)?;
+    m.add("ACTION_ACCEPT_DRAW", ACTION_ACCEPT_DRAW)?;
+    m.add("ACTION_DECLINE_DRAW", ACTION_DECLINE_DRAW)?;
+    m.add("ACTION_SPACE_V4", ACTION_SPACE_V4)?;
     m.add("SPATIAL_CHANNELS", SPATIAL_CHANNELS)?;
     m.add("GLOBAL_FEATURES", GLOBAL_FEATURES)?;
+    m.add("GLOBAL_FEATURES_V4", GLOBAL_FEATURES_V4)?;
     m.add_class::<PyRulesConfig>()?;
     m.add_class::<PyGameEngine>()?;
     m.add_class::<PyBatchedIsmcts>()?;
@@ -283,6 +315,49 @@ mod tests {
     use rand::Rng;
     use crate::engine::{DrawCause, Piece, Side, WinCause, RANK_ENGINEER, RANK_FLAG, RANK_LANDMINE};
     use crate::graph::BoardGraph;
+
+    #[test]
+    fn mutual_draw_offer_accept_decline_flow() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(1234);
+        let r = RulesConfig {
+            mine_is_smallest: true,
+            flag_is_smallest: true,
+            hq_allow_attack: false,
+            draw_70_enabled: true,
+            max_total_steps: 400,
+            max_no_capture_steps: 0,
+            mutual_draw_enabled: true,
+        };
+        let mut st = GameState::new_random(r, &mut rng);
+        for _ in 0..20 {
+            let acts = st.legal_actions();
+            assert!(!acts.contains(&ACTION_OFFER_DRAW));
+            st.apply_action(acts[0]);
+        }
+        assert!(st.can_offer_draw());
+        assert!(st.legal_actions().contains(&ACTION_OFFER_DRAW));
+        let offerer = st.current_turn;
+        let steps_before = st.total_steps;
+        assert!(st.apply_action(ACTION_OFFER_DRAW));
+        assert_eq!(st.total_steps, steps_before);
+        assert_eq!(st.current_turn, 1 - offerer);
+        assert_eq!(st.legal_actions(), vec![ACTION_ACCEPT_DRAW, ACTION_DECLINE_DRAW]);
+
+        let mut accepted = st.clone();
+        assert!(accepted.apply_action(ACTION_ACCEPT_DRAW));
+        assert_eq!(accepted.phase, GamePhase::Draw);
+        assert_eq!(accepted.draw_cause, DrawCause::MutualAgreement);
+        assert_eq!(accepted.adjudicated_value(0), 0.0);
+        assert_eq!(accepted.adjudicated_value(1), 0.0);
+
+        assert!(st.apply_action(ACTION_DECLINE_DRAW));
+        assert_eq!(st.phase, GamePhase::Playing);
+        assert_eq!(st.current_turn, offerer);
+        assert!(!st.can_offer_draw());
+        assert_eq!(st.draw_cooldown, 16);
+        assert!(!st.legal_actions().contains(&ACTION_OFFER_DRAW));
+        assert_eq!(GameState::sym_action(ACTION_OFFER_DRAW, 3), ACTION_OFFER_DRAW);
+    }
 
     #[test]
     fn random_setup_has_50_unrevealed_and_10_empty_camps() {
@@ -388,6 +463,8 @@ mod tests {
             last_to_node: None,
             dead_counts: [crate::engine::STANDARD_COUNTS; 2],
             recent_hashes: Vec::new(),
+            pending_draw_from: None,
+            draw_cooldown: 0,
         };
         // Mark all pieces dead except Red Engineer at (11,0)=55, Blue Flag at (11,1)=56, Blue Platoon at (0,0)=0
         st.dead_counts[0][RANK_ENGINEER as usize] -= 1;
@@ -449,6 +526,8 @@ mod tests {
             last_to_node: None,
             dead_counts: [crate::engine::STANDARD_COUNTS; 2],
             recent_hashes: Vec::new(),
+            pending_draw_from: None,
+            draw_cooldown: 0,
         };
         st.dead_counts[0][4] -= 1; // Red Platoon (last movable!)
         st.dead_counts[0][RANK_FLAG as usize] -= 1;
@@ -502,6 +581,8 @@ mod tests {
             last_to_node: None,
             dead_counts: [[0; 12]; 2],
             recent_hashes: Vec::new(),
+            pending_draw_from: None,
+            draw_cooldown: 0,
         };
         // Even draw has slight draw contempt (-0.08) for both sides
         assert!(st.adjudicated_value(0) < 0.0);

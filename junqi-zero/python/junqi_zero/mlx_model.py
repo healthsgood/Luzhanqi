@@ -142,19 +142,20 @@ class MlxJunqiZeroNet(nn.Module):
     def __init__(self, cfg: ModelConfig | None = None) -> None:
         super().__init__()
         self.cfg = cfg or ModelConfig(arch="transformer")
-        if self.cfg.arch != "transformer":
+        if self.cfg.arch not in ("transformer", "looped_transformer"):
             raise ValueError(
-                f"MlxJunqiZeroNet currently supports arch='transformer' (got '{self.cfg.arch}'). "
+                f"MlxJunqiZeroNet supports arch='transformer' or 'looped_transformer' (got '{self.cfg.arch}'). "
                 "Use PyTorch backend for resnet/hybrid."
             )
 
         c = self.cfg.channels
         gh = self.cfg.global_hidden
         pd = self.cfg.policy_embed_dim
+        gf = int(getattr(self.cfg, "global_features", GLOBAL_FEATURES))
         self.scale = 1.0 / math.sqrt(pd)
 
         self.global_encoder = nn.Sequential(
-            nn.Linear(GLOBAL_FEATURES, gh),
+            nn.Linear(gf, gh),
             nn.SiLU(),
             nn.Linear(gh, gh),
             nn.SiLU(),
@@ -163,10 +164,26 @@ class MlxJunqiZeroNet(nn.Module):
         self.token_in = nn.Linear(SPATIAL_CHANNELS, c)
         self.pos_emb = mx.random.normal((1, NODE_COUNT, c)) * 0.02
         self.global_to_stem = nn.Linear(gh, c)
-        self.blocks = [
-            MlxGraphTransformerBlock(c, self.cfg.num_heads, gh, self.cfg.ffn_mult)
-            for _ in range(self.cfg.num_blocks)
-        ]
+        if self.cfg.arch == "transformer":
+            self.blocks = [
+                MlxGraphTransformerBlock(c, self.cfg.num_heads, gh, self.cfg.ffn_mult)
+                for _ in range(self.cfg.num_blocks)
+            ]
+        else:
+            self.in_blocks = [
+                MlxGraphTransformerBlock(c, self.cfg.num_heads, gh, self.cfg.ffn_mult)
+                for _ in range(self.cfg.num_prelude)
+            ]
+            self.loop_blocks = [
+                MlxGraphTransformerBlock(c, self.cfg.num_heads, gh, self.cfg.ffn_mult)
+                for _ in range(self.cfg.num_loop_blocks)
+            ]
+            self.out_blocks = [
+                MlxGraphTransformerBlock(c, self.cfg.num_heads, gh, self.cfg.ffn_mult)
+                for _ in range(self.cfg.num_postlude)
+            ]
+            self.loop_step_emb = nn.Embedding(self.cfg.max_loops, gh)
+            self.loop_step_emb.weight = mx.zeros((self.cfg.max_loops, gh), dtype=mx.float32)
         self.final_norm = MlxRMSNorm(c)
 
         pol_dim = max(32, c // 2)
@@ -191,6 +208,9 @@ class MlxJunqiZeroNet(nn.Module):
             nn.SiLU(),
             nn.Linear(128, 1),
         )
+        self.enable_mutual_draw = bool(getattr(self.cfg, "enable_mutual_draw", False))
+        if self.enable_mutual_draw:
+            self.draw_head = nn.Linear(128, 3)
 
         # Non-trainable structural constants (stored outside parameter tree via leading underscore)
         rel_np = build_junqi_relation_matrix().numpy().astype(np.int32)
@@ -198,8 +218,13 @@ class MlxJunqiZeroNet(nn.Module):
         self._diag_mask = mx.array(np.eye(NODE_COUNT, dtype=np.bool_)[None, :, :])
         self._diag_eye = mx.array(np.eye(NODE_COUNT, dtype=np.float32)[None, :, :])
 
-    def __call__(self, spatial: mx.array, global_feats: mx.array) -> tuple[mx.array, mx.array]:
-        """Forward pass accepting spatial (B, 34, 12, 5) or (B, 34, 60) and global_feats (B, 32)."""
+    def __call__(
+        self,
+        spatial: mx.array,
+        global_feats: mx.array,
+        num_loops: int | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        """Forward pass accepting spatial (B, 34, 12, 5) or (B, 34, 60) and global_feats (B, 32 or 35)."""
         b = spatial.shape[0]
         if spatial.ndim == 4:
             tokens = mx.transpose(spatial.reshape(b, SPATIAL_CHANNELS, NODE_COUNT), (0, 2, 1))
@@ -208,8 +233,24 @@ class MlxJunqiZeroNet(nn.Module):
 
         g = self.global_encoder(global_feats)
         tokens = self.token_in(tokens) + self.pos_emb + self.global_to_stem(g)[:, None, :]
-        for blk in self.blocks:
-            tokens = blk(tokens, g, self._rel_idx)
+        if self.cfg.arch == "transformer":
+            for blk in self.blocks:
+                tokens = blk(tokens, g, self._rel_idx)
+        else:
+            for blk in self.in_blocks:
+                tokens = blk(tokens, g, self._rel_idx)
+            x0 = tokens
+            loops = self.cfg.default_loops if num_loops is None else int(num_loops)
+            loops = max(1, min(self.cfg.max_loops, loops))
+            inj = float(self.cfg.loop_inject_scale)
+            emb_w = self.loop_step_emb.weight.astype(g.dtype)
+            for k in range(loops):
+                g_k = g + emb_w[k][None, :]
+                tokens = tokens + inj * x0
+                for blk in self.loop_blocks:
+                    tokens = blk(tokens, g_k, self._rel_idx)
+            for blk in self.out_blocks:
+                tokens = blk(tokens, g, self._rel_idx)
         tokens = self.final_norm(tokens)
 
         # Factored Policy Head + Graph Relation Prior
@@ -226,10 +267,14 @@ class MlxJunqiZeroNet(nn.Module):
         policy_2d = mx.where(self._diag_mask, diag_vals, move_logits)
         policy_logits = policy_2d.reshape(b, ACTION_SPACE)
 
-        # Value Head
+        # Value Head (+ optional native mutual-draw head sharing pooled hidden state)
         v = self.val_node(tokens).reshape(b, 24 * NODE_COUNT)
         v = mx.concatenate([v, g], axis=1)
-        value = mx.tanh(self.val_fc(v))[:, 0]
+        h_val = self.val_fc.layers[1](self.val_fc.layers[0](v))
+        value = mx.tanh(self.val_fc.layers[2](h_val))[:, 0]
+        if self.enable_mutual_draw:
+            draw_logits = self.draw_head(h_val)  # (B, 3)
+            policy_logits = mx.concatenate([policy_logits, draw_logits], axis=-1)
         return policy_logits, value
 
 

@@ -26,20 +26,34 @@ ROWS = 12
 COLS = 5
 NODE_COUNT = ROWS * COLS
 ACTION_SPACE = NODE_COUNT * NODE_COUNT
+ACTION_OFFER_DRAW = ACTION_SPACE
+ACTION_ACCEPT_DRAW = ACTION_SPACE + 1
+ACTION_DECLINE_DRAW = ACTION_SPACE + 2
+ACTION_SPACE_V4 = ACTION_SPACE + 3
 SPATIAL_CHANNELS = 34
 GLOBAL_FEATURES = 32
+GLOBAL_FEATURES_V4 = 35
 NUM_GRAPH_RELATIONS = 8
 
 
 @dataclass
 class ModelConfig:
-    arch: str = "transformer"  # "resnet" | "transformer" | "hybrid"
+    arch: str = "transformer"  # "resnet" | "transformer" | "hybrid" | "looped_transformer"
     channels: int = 128        # ResNet channels or Transformer d_model
     num_blocks: int = 6        # ResNet blocks or Transformer encoder layers
-    num_heads: int = 8         # Attention heads (for transformer / hybrid)
-    ffn_mult: float = 2.5      # FFN expansion ratio (for transformer / hybrid)
+    num_heads: int = 8         # Attention heads (for transformer / hybrid / looped_transformer)
+    ffn_mult: float = 2.5      # FFN expansion ratio (for transformer / hybrid / looped_transformer)
     policy_embed_dim: int = 32
     global_hidden: int = 64
+    # v4 Looped-Transformer & Native Mutual Draw optional fields (defaults keep v3 100% compatible)
+    num_prelude: int = 1
+    num_loop_blocks: int = 2
+    num_postlude: int = 1
+    default_loops: int = 3
+    max_loops: int = 8
+    loop_inject_scale: float = 0.25
+    enable_mutual_draw: bool = False
+    global_features: int = GLOBAL_FEATURES
 
 
 def build_junqi_relation_matrix() -> torch.Tensor:
@@ -269,15 +283,16 @@ class JunqiZeroNet(nn.Module):
         super().__init__()
         self.cfg = cfg or ModelConfig()
         arch = self.cfg.arch
-        if arch not in ("resnet", "transformer", "hybrid"):
+        if arch not in ("resnet", "transformer", "hybrid", "looped_transformer"):
             raise ValueError(f"Unsupported arch: {arch}")
 
         c = self.cfg.channels
         gh = self.cfg.global_hidden
         pd = self.cfg.policy_embed_dim
+        gf = int(getattr(self.cfg, "global_features", GLOBAL_FEATURES))
 
         self.global_encoder = nn.Sequential(
-            nn.Linear(GLOBAL_FEATURES, gh),
+            nn.Linear(gf, gh),
             nn.SiLU(),
             nn.Linear(gh, gh),
             nn.SiLU(),
@@ -304,6 +319,23 @@ class JunqiZeroNet(nn.Module):
             self.blocks = nn.ModuleList(
                 [GraphTransformerBlock(c, self.cfg.num_heads, gh, self.cfg.ffn_mult) for _ in range(self.cfg.num_blocks)]
             )
+            self.final_norm = RMSNorm(c)
+        elif arch == "looped_transformer":
+            # v4 Recurrent-Depth Graph-Biased Looped Transformer: prelude + shared core * K + postlude
+            self.token_in = nn.Linear(SPATIAL_CHANNELS, c)
+            self.pos_emb = nn.Parameter(torch.randn(1, NODE_COUNT, c) * 0.02)
+            self.global_to_stem = nn.Linear(gh, c)
+            self.in_blocks = nn.ModuleList(
+                [GraphTransformerBlock(c, self.cfg.num_heads, gh, self.cfg.ffn_mult) for _ in range(self.cfg.num_prelude)]
+            )
+            self.loop_blocks = nn.ModuleList(
+                [GraphTransformerBlock(c, self.cfg.num_heads, gh, self.cfg.ffn_mult) for _ in range(self.cfg.num_loop_blocks)]
+            )
+            self.out_blocks = nn.ModuleList(
+                [GraphTransformerBlock(c, self.cfg.num_heads, gh, self.cfg.ffn_mult) for _ in range(self.cfg.num_postlude)]
+            )
+            self.loop_step_emb = nn.Embedding(self.cfg.max_loops, gh)
+            nn.init.zeros_(self.loop_step_emb.weight)
             self.final_norm = RMSNorm(c)
         else:
             # Hybrid: 2 local FiLMResBlocks (fast road/camp inductive bias) + GraphTransformerBlocks (global rail jumps!)
@@ -348,14 +380,24 @@ class JunqiZeroNet(nn.Module):
             nn.SiLU(),
             nn.Linear(128, 1),
         )
+        self.enable_mutual_draw = bool(getattr(self.cfg, "enable_mutual_draw", False))
+        if self.enable_mutual_draw:
+            # 3 extra logits: [OFFER_DRAW=3600, ACCEPT_DRAW=3601, DECLINE_DRAW=3602]
+            self.draw_head = nn.Linear(128, 3)
 
-    def forward(self, spatial: torch.Tensor, global_feats: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self,
+        spatial: torch.Tensor,
+        global_feats: torch.Tensor,
+        num_loops: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Args:
             spatial:      (B, 34, 12, 5) float32/float16
-            global_feats: (B, 32) float32/float16
+            global_feats: (B, 32 or 35) float32/float16
+            num_loops:    optional recurrent loop count K (only used by looped_transformer)
         Returns:
-            policy_logits: (B, 3600)
+            policy_logits: (B, 3600) or (B, 3603) when enable_mutual_draw=True
             value:         (B,) in [-1, +1]
         """
         b = spatial.shape[0]
@@ -371,6 +413,23 @@ class JunqiZeroNet(nn.Module):
             tokens = spatial.flatten(2).transpose(1, 2)
             tokens = self.token_in(tokens) + self.pos_emb + self.global_to_stem(g).unsqueeze(1)
             for blk in self.blocks:
+                tokens = blk(tokens, g, self.rel_idx)
+            tokens = self.final_norm(tokens)
+        elif self.cfg.arch == "looped_transformer":
+            tokens = spatial.flatten(2).transpose(1, 2)
+            tokens = self.token_in(tokens) + self.pos_emb + self.global_to_stem(g).unsqueeze(1)
+            for blk in self.in_blocks:
+                tokens = blk(tokens, g, self.rel_idx)
+            x0 = tokens
+            loops = self.cfg.default_loops if num_loops is None else int(num_loops)
+            loops = max(1, min(self.cfg.max_loops, loops))
+            inj = float(self.cfg.loop_inject_scale)
+            for k in range(loops):
+                g_k = g + self.loop_step_emb.weight[k].unsqueeze(0)
+                tokens = tokens + inj * x0
+                for blk in self.loop_blocks:
+                    tokens = blk(tokens, g_k, self.rel_idx)
+            for blk in self.out_blocks:
                 tokens = blk(tokens, g, self.rel_idx)
             tokens = self.final_norm(tokens)
         else:
@@ -396,10 +455,14 @@ class JunqiZeroNet(nn.Module):
         policy_2d = torch.where(self.diag_mask, diag_vals, move_logits)
         policy_logits = policy_2d.reshape(b, ACTION_SPACE)
 
-        # Value Head
+        # Value Head (+ optional native mutual-draw head sharing pooled hidden state)
         v = self.val_node(tokens).reshape(b, 24 * NODE_COUNT)
         v = torch.cat([v, g], dim=1)
-        value = torch.tanh(self.val_fc(v)).squeeze(-1)
+        h_val = self.val_fc[1](self.val_fc[0](v))
+        value = torch.tanh(self.val_fc[2](h_val)).squeeze(-1)
+        if self.enable_mutual_draw:
+            draw_logits = self.draw_head(h_val)  # (B, 3)
+            policy_logits = torch.cat([policy_logits, draw_logits], dim=-1)
         return policy_logits, value
 
 

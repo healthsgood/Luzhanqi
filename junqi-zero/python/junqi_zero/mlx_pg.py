@@ -14,6 +14,7 @@ Key anti-collapse safeguards:
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import time
@@ -407,6 +408,8 @@ def pg_train_loop(cfg: PGConfig) -> Path:
     run_path.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(cfg.seed)
     mx.random.seed(cfg.seed)
+    # Cap MLX Metal allocator cache to prevent unbounded growth & macOS swap thrashing on long runs.
+    mx.set_cache_limit(2 * 1024 * 1024 * 1024)
 
     model, model_cfg, start_iter = load_pt_into_mlx(cfg.resume)
     print(
@@ -420,8 +423,9 @@ def pg_train_loop(cfg: PGConfig) -> Path:
     anchor_runner = MlxInferenceRunner(model_cfg, use_fp16=cfg.fp16_rollout)
     anchor_runner.sync_from(model)
 
-    # Opponent pool always retains the original anchor at index 0
+    # Opponent pool always retains the original anchor at index 0; later slots are reused in-place (zero compile leak!)
     opp_runners: list[MlxInferenceRunner] = [anchor_runner]
+    pool_write_cursor = 0
 
     # Reference model for exact KL(pi_theta || pi_ref) anchoring
     ref_runner = anchor_runner
@@ -617,6 +621,7 @@ def pg_train_loop(cfg: PGConfig) -> Path:
                 f" | vsPool={int(stats['pool_wins'])}/{int(stats['pool_losses'])}/{int(stats['pool_draws'])}"
             )
 
+        mem_mb = (mx.get_active_memory() + mx.get_cache_memory()) / (1024 * 1024)
         print(
             f"[PG {it:04d}/{cfg.iterations:04d}] "
             f"roll={roll_sec:.1f}s ({int(stats['samples'])} pos, avg={stats['avg_len']:.1f}, "
@@ -624,7 +629,7 @@ def pg_train_loop(cfg: PGConfig) -> Path:
             f"tr={tr_sec:.1f}s ({steps_done}st) | lr={cur_lr:.2e} | "
             f"pol={pl_sum/denom:+.4f} val={vl_sum/denom:.4f} kl={kl_sum/denom:.4f} "
             f"ent={ent_sum/denom:.3f} clip={cf_sum/denom:.2f}{pool_str} | "
-            f"{gph:.0f} games/h",
+            f"mem={mem_mb:.0f}MB | {gph:.0f} games/h",
             flush=True,
         )
 
@@ -639,14 +644,24 @@ def pg_train_loop(cfg: PGConfig) -> Path:
                 extra={"pg_config": asdict(cfg)},
             )
 
-        # Periodically add a frozen snapshot to the historical opponent pool (keep anchor at slot 0!)
+        # Periodically snapshot into the historical opponent pool (keep anchor at slot 0; reuse slots in-place!)
         if cfg.snapshot_every > 0 and it % cfg.snapshot_every == 0:
-            snap = MlxInferenceRunner(model_cfg, use_fp16=cfg.fp16_rollout)
-            snap.sync_from(model)
-            opp_runners.append(snap)
-            if len(opp_runners) > max(2, cfg.opp_pool_size):
-                # Keep index 0 (original anchor) + newest snapshots
-                opp_runners = [opp_runners[0]] + opp_runners[-(cfg.opp_pool_size - 1) :]
+            max_pool = max(2, cfg.opp_pool_size)
+            if len(opp_runners) < max_pool:
+                snap = MlxInferenceRunner(model_cfg, use_fp16=cfg.fp16_rollout)
+                snap.sync_from(model)
+                opp_runners.append(snap)
+            else:
+                # Overwrite oldest non-anchor slot in-place to avoid allocating/compiling new Metal runners forever
+                ring_len = max_pool - 1
+                target_slot = 1 + (pool_write_cursor % ring_len)
+                opp_runners[target_slot].sync_from(model)
+                pool_write_cursor += 1
+
+        # Explicitly free rollout arrays & clear Metal cache every iter -> flat O(1) memory forever
+        del batch
+        gc.collect()
+        mx.clear_cache()
 
         # Periodic fast pure 0-search Arena check vs original anchor checkpoint
         if cfg.eval_every > 0 and (it % cfg.eval_every == 0 or it == cfg.iterations):

@@ -55,6 +55,8 @@ _HEAD_OR_EMBED_KEYS = (
     "from_bias",
     "to_bias",
     "flip_head",
+    "loop_step_emb",
+    "draw_head",
     "val_fc.layers.2",
     "val_fc.2",
 )
@@ -196,6 +198,23 @@ class MlxHybridMuonAdamW:
 class MlxInferenceRunner:
     """Dedicated compiled FP16/FP32 inference mirror bridging MLX GPU <-> Rust BatchedIsmcts."""
 
+    _BATCH_BUCKETS = (16, 32, 64, 128, 256, 512)
+
+    @classmethod
+    def _pad_to_bucket(
+        cls, sp_f32: mx.array, gl_f32: mx.array
+    ) -> tuple[mx.array, mx.array, int]:
+        b = int(sp_f32.shape[0])
+        for bucket in cls._BATCH_BUCKETS:
+            if b <= bucket:
+                if b == bucket:
+                    return sp_f32, gl_f32, b
+                pad_n = bucket - b
+                sp_pad = mx.concatenate([sp_f32, mx.zeros((pad_n,) + sp_f32.shape[1:], dtype=sp_f32.dtype)], axis=0)
+                gl_pad = mx.concatenate([gl_f32, mx.zeros((pad_n,) + gl_f32.shape[1:], dtype=gl_f32.dtype)], axis=0)
+                return sp_pad, gl_pad, b
+        return sp_f32, gl_f32, b
+
     def __init__(self, model_cfg: ModelConfig, use_fp16: bool = True) -> None:
         self.use_fp16 = use_fp16
         self.infer_dtype = mx.float16 if use_fp16 else mx.float32
@@ -212,7 +231,38 @@ class MlxInferenceRunner:
             logits, vals = infer_model(sp_f32.astype(infer_dtype), gl_f32.astype(infer_dtype))
             return logits.astype(mx.float32), vals.astype(mx.float32)
 
-        self._forward = _compiled_forward
+        self._forward_raw = _compiled_forward
+        self._forward_by_k: dict[int, Any] = {}
+
+    def _forward(self, sp_f32: mx.array, gl_f32: mx.array) -> tuple[mx.array, mx.array]:
+        # Fixed batch buckets prevent @mx.compile from caching 256+ graphs & leaking tens of GB of Metal buffers.
+        sp_in, gl_in, orig_b = self._pad_to_bucket(sp_f32, gl_f32)
+        logits, vals = self._forward_raw(sp_in, gl_in)
+        if orig_b < int(sp_in.shape[0]):
+            return logits[:orig_b], vals[:orig_b]
+        return logits, vals
+
+    def forward_with_loops(self, sp_f32: mx.array, gl_f32: mx.array, num_loops: int | None = None) -> tuple[mx.array, mx.array]:
+        if num_loops is None:
+            return self._forward(sp_f32, gl_f32)
+        k = int(num_loops)
+        fn = self._forward_by_k.get(k)
+        if fn is None:
+            infer_dtype = self.infer_dtype
+            infer_model = self.infer_model
+
+            @partial(mx.compile, inputs=infer_model.state)
+            def _compiled_forward_k(sp_in: mx.array, gl_in: mx.array) -> tuple[mx.array, mx.array]:
+                logits, vals = infer_model(sp_in.astype(infer_dtype), gl_in.astype(infer_dtype), num_loops=k)
+                return logits.astype(mx.float32), vals.astype(mx.float32)
+
+            fn = _compiled_forward_k
+            self._forward_by_k[k] = fn
+        sp_in, gl_in, orig_b = self._pad_to_bucket(sp_f32, gl_f32)
+        logits, vals = fn(sp_in, gl_in)
+        if orig_b < int(sp_in.shape[0]):
+            return logits[:orig_b], vals[:orig_b]
+        return logits, vals
 
     def sync_from(self, train_model: MlxJunqiZeroNet) -> None:
         params = train_model.parameters()
