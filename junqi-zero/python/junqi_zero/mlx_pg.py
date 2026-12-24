@@ -82,6 +82,7 @@ class PGConfig:
     seed: int = 2026
     fp16_rollout: bool = True
     bf16_train: bool = True
+    continuous: bool = True
 
 
 def _sample_actions_from_logits(
@@ -151,6 +152,251 @@ def _compute_gae(
         adv[t] = gae
         ret[t] = gae + values[t]
     return adv, ret
+
+
+class ContinuousRolloutPool:
+    """Always-full rolling Rust `PgEnvBatch` pool that eliminates tail small-batch GPU waste.
+
+    Whenever a game finishes, its slot is immediately reset in-place with a fresh sampled-rule game,
+    keeping the forward batch ~100% saturated every single ply (`~215` plies per 256 completed games
+    instead of waiting `400` plies for the slowest 1-2 games!).
+    """
+
+    def __init__(self, cfg: PGConfig, seed: int, opp_runners: list[MlxInferenceRunner], rng: np.random.Generator) -> None:
+        self.cfg = cfg
+        self.n_slots = cfg.parallel_games
+        self.env = _core.PgEnvBatch(self.n_slots, seed=seed, max_total_steps=cfg.max_total_steps, mutual_draw=False)
+        self.reset_counter = seed * 10000 + self.n_slots
+        self.opp_idx: list[int] = [-1] * self.n_slots
+        self.learner_is_p0: list[bool] = [True] * self.n_slots
+        self.slot_ply: list[int] = [0] * self.n_slots
+        self.trajs: list[list[list[tuple[np.ndarray, np.ndarray, np.ndarray, int, float, float]]]] = [
+            [[], []] for _ in range(self.n_slots)
+        ]
+        for i in range(self.n_slots):
+            self._assign_slot(i, opp_runners, rng)
+
+    def _assign_slot(self, slot: int, opp_runners: list[MlxInferenceRunner], rng: np.random.Generator) -> None:
+        self.reset_counter += 1
+        if opp_runners and rng.random() < self.cfg.opp_pool_prob:
+            self.opp_idx[slot] = int(rng.integers(0, len(opp_runners)))
+            self.learner_is_p0[slot] = bool(self.reset_counter % 2 == 0)
+        else:
+            self.opp_idx[slot] = -1
+            self.learner_is_p0[slot] = True
+        self.slot_ply[slot] = 0
+        self.trajs[slot] = [[], []]
+
+    def collect(
+        self,
+        learner_runner: MlxInferenceRunner,
+        opp_runners: list[MlxInferenceRunner],
+        target_games: int,
+        rng: np.random.Generator,
+    ) -> tuple[dict[str, np.ndarray], dict[str, float]]:
+        cfg = self.cfg
+        env = self.env
+        sp_list: list[np.ndarray] = []
+        gl_list: list[np.ndarray] = []
+        act_list: list[int] = []
+        legal_rows: list[np.ndarray] = []
+        old_lp_list: list[float] = []
+        adv_list: list[float] = []
+        ret_list: list[float] = []
+
+        games_done = 0
+        wins = losses = draws = 0
+        win_flag = win_no_mov = win_stale = 0
+        draw_rep = draw_no_cap = draw_step_cap = draw_mutual = 0
+        total_steps_sum = 0
+        abs_z_sum = 0.0
+        pool_wins = pool_losses = pool_draws = 0
+        z_denom = 0
+        open_p = cfg.opening_plies
+
+        while games_done < target_games:
+            active, turns = env.active_indices_and_turns()
+            if not active:
+                break
+
+            l_open: list[int] = []
+            l_open_t: list[int] = []
+            l_main: list[int] = []
+            l_main_t: list[int] = []
+            opp_grps: dict[int, list[int]] = {}
+            opp_open: dict[int, list[int]] = {}
+
+            for gi, turn in zip(active, turns):
+                oi = self.opp_idx[gi]
+                is_open = self.slot_ply[gi] < open_p
+                if oi < 0 or (turn == 0) == self.learner_is_p0[gi]:
+                    if is_open:
+                        l_open.append(gi)
+                        l_open_t.append(turn)
+                    else:
+                        l_main.append(gi)
+                        l_main_t.append(turn)
+                else:
+                    if is_open:
+                        opp_open.setdefault(oi, []).append(gi)
+                    else:
+                        opp_grps.setdefault(oi, []).append(gi)
+
+            # Merge learner opening & main turns into ONE single full GPU batch when temperatures match!
+            if cfg.opening_temp == cfg.sample_temp:
+                merged = l_open + l_main
+                merged_t = l_open_t + l_main_t
+                l_groups = ((merged, merged_t, cfg.sample_temp),) if merged else ()
+            else:
+                l_groups = tuple(
+                    g for g in ((l_open, l_open_t, cfg.opening_temp), (l_main, l_main_t, cfg.sample_temp)) if g[0]
+                )
+
+            for grp, gturns, temp in l_groups:
+                b = len(grp)
+                sp_bytes, gl_bytes, off_bytes, act_bytes = env.encode_batch(grp)
+                sp_np = np.frombuffer(sp_bytes, dtype=np.float32).reshape(b, SPATIAL_CHANNELS, NODE_COUNT)
+                gl_np = np.frombuffer(gl_bytes, dtype=np.float32).reshape(b, GLOBAL_FEATURES)
+                offsets = np.frombuffer(off_bytes, dtype=np.uint32)
+                acts_flat = np.frombuffer(act_bytes, dtype=np.uint16)
+
+                logits_mx, vals_mx = learner_runner._forward(mx.array(sp_np), mx.array(gl_np))
+                mx.eval(logits_mx, vals_mx)
+                logits_np = np.asarray(logits_mx, dtype=np.float32)
+                vals_np = np.asarray(vals_mx, dtype=np.float32)
+
+                ch_bytes, lp_bytes = env.sample_and_step(
+                    grp, logits_np.tobytes(), ACTION_SPACE, off_bytes, act_bytes, temp
+                )
+                chosen = np.frombuffer(ch_bytes, dtype=np.int32)
+                old_lps = np.frombuffer(lp_bytes, dtype=np.float32)
+
+                for k in range(b):
+                    act = int(chosen[k])
+                    if act < 0:
+                        continue
+                    gi = grp[k]
+                    turn = gturns[k]
+                    p0 = int(offsets[k])
+                    p1 = int(offsets[k + 1])
+                    # Copy per-row compact array so completed game frees entire ply buffer promptly
+                    self.trajs[gi][turn].append(
+                        (sp_np[k].copy(), gl_np[k].copy(), acts_flat[p0:p1].copy(), act, float(old_lps[k]), float(vals_np[k]))
+                    )
+                    self.slot_ply[gi] += 1
+
+            for o_dict, o_temp in ((opp_open, 0.5), (opp_grps, 0.35)):
+                for oi, grp in o_dict.items():
+                    b = len(grp)
+                    sp_bytes, gl_bytes, off_bytes, act_bytes = env.encode_batch(grp)
+                    sp_np = np.frombuffer(sp_bytes, dtype=np.float32).reshape(b, SPATIAL_CHANNELS, NODE_COUNT)
+                    gl_np = np.frombuffer(gl_bytes, dtype=np.float32).reshape(b, GLOBAL_FEATURES)
+                    logits_mx, _ = opp_runners[oi]._forward(mx.array(sp_np), mx.array(gl_np))
+                    mx.eval(logits_mx)
+                    logits_np = np.asarray(logits_mx, dtype=np.float32)
+                    env.sample_and_step(grp, logits_np.tobytes(), ACTION_SPACE, off_bytes, act_bytes, o_temp)
+                    for gi in grp:
+                        self.slot_ply[gi] += 1
+
+            # Harvest finished slots & IMMEDIATELY refill them with fresh games (batch stays 100% full!)
+            finished = env.harvest_and_reset(self.reset_counter, cfg.max_total_steps)
+            for slot, phase, win_cause, draw_cause, total_steps, z0, z1 in finished:
+                games_done += 1
+                total_steps_sum += int(total_steps)
+                if phase in (1, 2):
+                    if phase == 1:
+                        wins += 1
+                    else:
+                        losses += 1
+                    if win_cause == 1:
+                        win_flag += 1
+                    elif win_cause == 2:
+                        win_no_mov += 1
+                    elif win_cause == 3:
+                        win_stale += 1
+                else:
+                    draws += 1
+                    if draw_cause == 1:
+                        draw_rep += 1
+                    elif draw_cause == 2:
+                        draw_no_cap += 1
+                    elif draw_cause == 5:
+                        draw_mutual += 1
+                    else:
+                        draw_step_cap += 1
+
+                if self.opp_idx[slot] >= 0:
+                    l_slot = 0 if self.learner_is_p0[slot] else 1
+                    if phase in (1, 2):
+                        if (phase == 1) == (l_slot == 0):
+                            pool_wins += 1
+                        else:
+                            pool_losses += 1
+                    else:
+                        pool_draws += 1
+
+                for pslot, z in ((0, float(z0)), (1, float(z1))):
+                    t_list = self.trajs[slot][pslot]
+                    if not t_list:
+                        continue
+                    z_denom += 1
+                    abs_z_sum += abs(z)
+                    vals = [step[5] for step in t_list]
+                    advs, rets = _compute_gae(vals, z, cfg.gamma, cfg.gae_lambda)
+                    for k, (s_arr, g_arr, acts, act_id, old_lp, _v) in enumerate(t_list):
+                        sp_list.append(s_arr)
+                        gl_list.append(g_arr)
+                        legal_rows.append(acts)
+                        act_list.append(act_id)
+                        old_lp_list.append(old_lp)
+                        adv_list.append(advs[k])
+                        ret_list.append(rets[k])
+
+                self._assign_slot(slot, opp_runners, rng)
+
+        n_samples = len(act_list)
+        adv_arr = np.asarray(adv_list, dtype=np.float32)
+        if n_samples > 1:
+            adv_arr = (adv_arr - float(adv_arr.mean())) / (float(adv_arr.std()) + 1e-6)
+
+        leg_offsets = np.empty((n_samples + 1,), dtype=np.int64)
+        leg_offsets[0] = 0
+        for i, a_row in enumerate(legal_rows):
+            leg_offsets[i + 1] = leg_offsets[i] + a_row.shape[0]
+        leg_acts = np.concatenate(legal_rows, axis=0) if n_samples > 0 else np.zeros((0,), dtype=np.uint16)
+
+        batch = {
+            "sp": np.stack(sp_list, axis=0).astype(np.float32, copy=False) if n_samples > 0 else np.zeros((0, SPATIAL_CHANNELS, NODE_COUNT), dtype=np.float32),
+            "gl": np.stack(gl_list, axis=0).astype(np.float32, copy=False) if n_samples > 0 else np.zeros((0, GLOBAL_FEATURES), dtype=np.float32),
+            "leg_off": leg_offsets,
+            "leg_act": leg_acts,
+            "act": np.asarray(act_list, dtype=np.int32),
+            "old_lp": np.asarray(old_lp_list, dtype=np.float32),
+            "adv": adv_arr,
+            "ret": np.asarray(ret_list, dtype=np.float32),
+        }
+        z_denom = max(1, z_denom)
+        stats = {
+            "games": float(games_done),
+            "samples": float(n_samples),
+            "avg_len": total_steps_sum / max(1, games_done),
+            "wins": float(wins),
+            "losses": float(losses),
+            "draws": float(draws),
+            "win_flag": float(win_flag),
+            "win_no_mov": float(win_no_mov),
+            "win_stale": float(win_stale),
+            "draw_rep": float(draw_rep),
+            "draw_no_cap": float(draw_no_cap),
+            "draw_step_cap": float(draw_step_cap),
+            "draw_mutual": float(draw_mutual),
+            "abs_z": abs_z_sum / z_denom,
+            "pool_games": float(pool_wins + pool_losses + pool_draws),
+            "pool_wins": float(pool_wins),
+            "pool_losses": float(pool_losses),
+            "pool_draws": float(pool_draws),
+        }
+        return batch, stats
 
 
 def collect_pg_rollout(
@@ -604,13 +850,18 @@ def pg_train_loop(cfg: PGConfig) -> Path:
         cosine = 0.5 * (1.0 + math.cos(math.pi * prog))
         return cfg.lr * (cfg.min_lr_ratio + (1.0 - cfg.min_lr_ratio) * cosine)
 
+    rollout_pool = ContinuousRolloutPool(cfg, cfg.seed, opp_runners, rng) if cfg.continuous else None
+
     for it in range(1, cfg.iterations + 1):
         cur_lr = compute_lr(it)
         lr_arr = mx.array(cur_lr, dtype=mx.float32)
         learner_runner.sync_from(model)
 
         t0 = time.perf_counter()
-        batch, stats = collect_pg_rollout(learner_runner, opp_runners, cfg, iter_seed=cfg.seed + it, rng=rng)
+        if rollout_pool is not None:
+            batch, stats = rollout_pool.collect(learner_runner, opp_runners, cfg.parallel_games, rng)
+        else:
+            batch, stats = collect_pg_rollout(learner_runner, opp_runners, cfg, iter_seed=cfg.seed + it, rng=rng)
         roll_sec = time.perf_counter() - t0
         total_games += int(stats["games"])
 
@@ -623,7 +874,11 @@ def pg_train_loop(cfg: PGConfig) -> Path:
         if n > 0:
             leg_off = batch["leg_off"]
             leg_act = batch["leg_act"]
-            legal_buf = np.empty((eff_bs, ACTION_SPACE), dtype=np.bool_)
+            # Ping-pong double-buffered legal masks enable true CPU/GPU overlap via mx.async_eval!
+            legal_bufs = [
+                np.empty((eff_bs, ACTION_SPACE), dtype=np.bool_),
+                np.empty((eff_bs, ACTION_SPACE), dtype=np.bool_),
+            ]
             zero_ref = mx.zeros((eff_bs, ACTION_SPACE), dtype=mx.float32) if kl_coef == 0.0 else None
             pl_acc = mx.array(0.0, dtype=mx.float32)
             vl_acc = mx.array(0.0, dtype=mx.float32)
@@ -631,55 +886,76 @@ def pg_train_loop(cfg: PGConfig) -> Path:
             ent_acc = mx.array(0.0, dtype=mx.float32)
             cf_acc = mx.array(0.0, dtype=mx.float32)
 
+            max_steps = cfg.max_steps_per_iter * cfg.ppo_epochs
+            step_indices: list[np.ndarray] = []
             for _ep in range(cfg.ppo_epochs):
                 perm = rng.permutation(n)
                 for start in range(0, n, eff_bs):
-                    if steps_done >= cfg.max_steps_per_iter * cfg.ppo_epochs:
+                    if len(step_indices) >= max_steps:
                         break
                     idx = perm[start : start + eff_bs]
-                    cur_b = idx.shape[0]
-                    if cur_b < min(16, eff_bs):
-                        continue
-                    sp_mx = mx.array(batch["sp"][idx])
-                    gl_mx = mx.array(batch["gl"][idx])
-                    # Materialize dense bool mask only for this minibatch (reuses single buffer)
-                    cur_leg = legal_buf[:cur_b]
-                    cur_leg.fill(False)
-                    for row_i, pos_i in enumerate(idx):
-                        p0 = int(leg_off[pos_i])
-                        p1 = int(leg_off[pos_i + 1])
-                        cur_leg[row_i, leg_act[p0:p1]] = True
+                    if idx.shape[0] >= min(16, eff_bs):
+                        step_indices.append(idx)
 
-                    # Skip ref_runner completely in RL-Zero (kl_coef == 0) & avoid extra GPU sync barrier!
+            sp_all = batch["sp"]
+            gl_all = batch["gl"]
+            act_all = batch["act"]
+            olp_all = batch["old_lp"]
+            adv_all = batch["adv"]
+            ret_all = batch["ret"]
+
+            def _prep_step(slot_i: int, idx: np.ndarray) -> tuple[mx.array, ...]:
+                cur_b = idx.shape[0]
+                cur_leg = legal_bufs[slot_i & 1][:cur_b]
+                cur_leg.fill(False)
+                for row_i, pos_i in enumerate(idx):
+                    p0 = int(leg_off[pos_i])
+                    p1 = int(leg_off[pos_i + 1])
+                    cur_leg[row_i, leg_act[p0:p1]] = True
+                return (
+                    mx.array(sp_all[idx]),
+                    mx.array(gl_all[idx]),
+                    mx.array(cur_leg),
+                    mx.array(act_all[idx]),
+                    mx.array(olp_all[idx]),
+                    mx.array(adv_all[idx]),
+                    mx.array(ret_all[idx]),
+                )
+
+            if step_indices:
+                # Prefetch step 0, then overlap CPU prep of step i+1 with async GPU exec of step i!
+                cur_pkg = _prep_step(0, step_indices[0])
+                for si in range(len(step_indices)):
+                    sp_mx, gl_mx, leg_mx, act_mx, olp_mx, adv_mx, ret_mx = cur_pkg
                     if kl_coef == 0.0:
+                        cur_b = int(sp_mx.shape[0])
                         ref_logits = zero_ref[:cur_b] if cur_b < eff_bs else zero_ref
                     else:
                         ref_logits, _ = ref_runner._forward(sp_mx, gl_mx)
 
                     pl, vl, kl, ent, cf = compiled_pg_step(
-                        sp_mx,
-                        gl_mx,
-                        ref_logits,
-                        mx.array(cur_leg),
-                        mx.array(batch["act"][idx]),
-                        mx.array(batch["old_lp"][idx]),
-                        mx.array(batch["adv"][idx]),
-                        mx.array(batch["ret"][idx]),
-                        lr_arr,
+                        sp_mx, gl_mx, ref_logits, leg_mx, act_mx, olp_mx, adv_mx, ret_mx, lr_arr
                     )
                     pl_acc = pl_acc + pl
                     vl_acc = vl_acc + vl
                     kl_acc = kl_acc + kl
                     ent_acc = ent_acc + ent
                     cf_acc = cf_acc + cf
-                    mx.eval(pl_acc, vl_acc, kl_acc, ent_acc, cf_acc, model.state, optimizer.state)
+                    mx.async_eval(pl_acc, vl_acc, kl_acc, ent_acc, cf_acc, model.state, optimizer.state)
                     steps_done += 1
+                    # Keep at most 4 steps in-flight so peak GPU/RSS memory stays tightly bounded!
+                    if (si + 1) % 4 == 0:
+                        mx.eval(pl_acc, vl_acc, kl_acc, ent_acc, cf_acc, model.state, optimizer.state)
 
-            pl_sum = float(pl_acc.item())
-            vl_sum = float(vl_acc.item())
-            kl_sum = float(kl_acc.item())
-            ent_sum = float(ent_acc.item())
-            cf_sum = float(cf_acc.item())
+                    if si + 1 < len(step_indices):
+                        cur_pkg = _prep_step(si + 1, step_indices[si + 1])
+
+                mx.eval(pl_acc, vl_acc, kl_acc, ent_acc, cf_acc, model.state, optimizer.state)
+                pl_sum = float(pl_acc.item())
+                vl_sum = float(vl_acc.item())
+                kl_sum = float(kl_acc.item())
+                ent_sum = float(ent_acc.item())
+                cf_sum = float(cf_acc.item())
 
         tr_sec = time.perf_counter() - t1
         denom = max(1, steps_done)
@@ -791,6 +1067,7 @@ def parse_pg_args() -> PGConfig:
     p.add_argument("--seed", type=int, default=2026)
     p.add_argument("--no-fp16-rollout", action="store_true")
     p.add_argument("--no-bf16-train", action="store_true")
+    p.add_argument("--no-continuous", action="store_true", help="Disable always-full rolling pool (use wave mode)")
     args = p.parse_args()
     return PGConfig(
         resume=args.resume,
@@ -827,6 +1104,7 @@ def parse_pg_args() -> PGConfig:
         seed=args.seed,
         fp16_rollout=not args.no_fp16_rollout,
         bf16_train=not args.no_bf16_train,
+        continuous=not args.no_continuous,
     )
 
 

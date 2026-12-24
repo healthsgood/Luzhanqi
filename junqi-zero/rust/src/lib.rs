@@ -488,6 +488,59 @@ impl PyPgEnvBatch {
             })
             .collect()
     }
+
+    /// Detect finished slots, return their terminal summaries, and IMMEDIATELY reset them in-place
+    /// with fresh sampled-rule games so the GPU rollout batch stays 100% full forever (zero tail waste!).
+    /// Returns `Vec<(slot_idx, phase, win_cause, draw_cause, total_steps, adj_val_p0, adj_val_p1)>`.
+    fn harvest_and_reset(
+        &mut self,
+        next_seed_base: u64,
+        max_total_steps: u16,
+    ) -> Vec<(usize, u8, u8, u8, u16, f32, f32)> {
+        let mut finished = Vec::new();
+        let use_v4 = self.mutual_draw;
+        for i in 0..self.states.len() {
+            if self.states[i].phase == GamePhase::Playing {
+                continue;
+            }
+            let st = &self.states[i];
+            finished.push((
+                i,
+                st.phase as u8,
+                st.win_cause as u8,
+                st.draw_cause as u8,
+                st.total_steps,
+                st.adjudicated_value(0),
+                st.adjudicated_value(1),
+            ));
+            let mut r = Xoshiro256PlusPlus::seed_from_u64(
+                next_seed_base
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(i as u64)
+                    .wrapping_add(finished.len() as u64 * 10007),
+            );
+            let rules = if use_v4 {
+                RulesConfig::sample_for_training_v4(&mut r, max_total_steps)
+            } else {
+                RulesConfig::sample_for_training(&mut r, max_total_steps)
+            };
+            self.states[i] = GameState::new_random(rules, &mut r);
+        }
+        finished
+    }
+
+    /// Return `(active_indices, active_turns)` in one single call to cut Python/Rust roundtrips.
+    fn active_indices_and_turns(&self) -> (Vec<usize>, Vec<u8>) {
+        let mut idx = Vec::with_capacity(self.states.len());
+        let mut turns = Vec::with_capacity(self.states.len());
+        for (i, st) in self.states.iter().enumerate() {
+            if st.phase == GamePhase::Playing {
+                idx.push(i);
+                turns.push(st.current_turn);
+            }
+        }
+        (idx, turns)
+    }
 }
 
 #[pymodule]
