@@ -497,7 +497,7 @@ impl GameState {
                 actions.push((from * NODE_COUNT + to) as u16);
             }
         }
-        if self.can_offer_draw() {
+        if !actions.is_empty() && self.can_offer_draw() {
             actions.push(ACTION_OFFER_DRAW);
         }
         actions

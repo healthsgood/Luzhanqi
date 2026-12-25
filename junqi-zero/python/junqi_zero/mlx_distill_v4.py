@@ -42,6 +42,7 @@ from .model import (
     ACTION_DECLINE_DRAW,
     ACTION_OFFER_DRAW,
     ACTION_SPACE,
+    ACTION_SPACE_V4,
     GLOBAL_FEATURES,
     GLOBAL_FEATURES_V4,
     NODE_COUNT,
@@ -87,7 +88,7 @@ def _collect_teacher_dataset(
     cfg: DistillV4Config,
     rng: np.random.Generator,
 ) -> dict[str, np.ndarray]:
-    """Plays fast batched games with the v3 teacher and captures soft legal policies + values."""
+    """Plays ultra-fast zero-copy Rust `PgEnvBatch(mutual_draw=True)` games with the v3 teacher."""
     batch_games = 256
     sp_list: list[np.ndarray] = []
     gl_list: list[np.ndarray] = []
@@ -104,92 +105,88 @@ def _collect_teacher_dataset(
 
     while games_done < cfg.games:
         n = min(batch_games, cfg.games - games_done)
-        engines = [
-            _core.GameEngine.new_sampled_rules(
-                seed=cfg.seed * 1000 + games_done + i,
-                max_total_steps=cfg.max_total_steps,
-                mutual_draw=True,
-            )
-            for i in range(n)
-        ]
-        active = list(range(n))
+        env = _core.PgEnvBatch(
+            n,
+            seed=cfg.seed * 1000 + games_done,
+            max_total_steps=cfg.max_total_steps,
+            mutual_draw=True,
+        )
+        active = env.active_indices()
         ply = 0
 
         while active:
             b = len(active)
-            sp_np = np.empty((b, SPATIAL_CHANNELS, NODE_COUNT), dtype=np.float32)
-            gl_t = np.empty((b, GLOBAL_FEATURES), dtype=np.float32)
-            legal_list: list[list[int]] = []
+            sp_bytes, gl_bytes, off_bytes, act_bytes = env.encode_batch(active)
+            sp_np = np.frombuffer(sp_bytes, dtype=np.float32).reshape(b, SPATIAL_CHANNELS, NODE_COUNT)
+            gl_v4 = np.frombuffer(gl_bytes, dtype=np.float32).reshape(b, GLOBAL_FEATURES_V4)
+            offsets = np.frombuffer(off_bytes, dtype=np.uint32)
+            acts_flat = np.frombuffer(act_bytes, dtype=np.uint16)
 
-            for i, gi in enumerate(active):
-                eng = engines[gi]
-                s_flat, g_flat = eng.encode_observation(sym=0)
-                sp_np[i] = np.asarray(s_flat, dtype=np.float32).reshape(SPATIAL_CHANNELS, NODE_COUNT)
-                gl_t[i] = np.asarray(g_flat, dtype=np.float32)
-                legal_list.append([a for a in eng.legal_actions() if a < ACTION_SPACE])
-
+            gl_t = np.ascontiguousarray(gl_v4[:, :GLOBAL_FEATURES])
             logits_mx, vals_mx = teacher_runner._forward(mx.array(sp_np), mx.array(gl_t))
             mx.eval(logits_mx, vals_mx)
             logits_np = np.asarray(logits_mx, dtype=np.float32)
             vals_np = np.asarray(vals_mx, dtype=np.float32)
 
-            temp = cfg.opening_temp if ply < 10 else cfg.teacher_temp
-            inv_t = 1.0 / max(1e-3, temp)
+            # Build padded (b, 3603) logits so Rust `sample_and_step` never picks draw actions (>=3600).
+            logits_pad = np.full((b, ACTION_SPACE_V4), -1e9, dtype=np.float32)
+            logits_pad[:, :ACTION_SPACE] = logits_np
 
-            for i, gi in enumerate(active):
-                eng = engines[gi]
-                acts = legal_list[i]
-                if not acts:
+            temp = cfg.opening_temp if ply < 10 else cfg.teacher_temp
+            # Apply slight explore_eps noise via uniform random logits override on selected rows.
+            if cfg.explore_eps > 0.0:
+                exp_mask = rng.random(b) < cfg.explore_eps
+                if np.any(exp_mask):
+                    logits_pad[exp_mask, :ACTION_SPACE] = 0.0
+
+            # Strictly exclude mutual-draw actions (>= 3600) from the CSR mask passed to Rust `sample_and_step`
+            # (avoiding float32 `exp(-40)` tail rounding ever picking OFFER_DRAW during teacher rollout).
+            filt_offs = np.empty((b + 1,), dtype=np.uint32)
+            filt_offs[0] = 0
+            filt_chunks: list[np.ndarray] = []
+
+            for i in range(b):
+                p0 = int(offsets[i])
+                p1 = int(offsets[i + 1])
+                raw_acts = acts_flat[p0:p1]
+                acts = raw_acts[raw_acts < ACTION_SPACE]
+                filt_chunks.append(acts)
+                filt_offs[i + 1] = filt_offs[i] + acts.size
+                if acts.size == 0:
                     continue
-                row = logits_np[i]
-                raw = np.asarray([row[a] for a in acts], dtype=np.float32)
-                # Soft target at T=1.0 for clean probability distillation
+                raw = logits_np[i, acts]
                 t_raw = raw - float(np.max(raw))
                 t_exp = np.exp(np.clip(t_raw, -30.0, 0.0))
                 t_probs = t_exp / float(np.sum(t_exp))
 
-                # Build v4 global features (35-dim)
-                _, g_v4 = eng.encode_observation_v4(sym=0)
-                g_v4_arr = np.asarray(g_v4, dtype=np.float32)
-
                 sp_list.append(sp_np[i].astype(np.float16))
-                gl_list.append(g_v4_arr)
+                gl_list.append(gl_v4[i].copy())
                 val_list.append(float(vals_np[i]))
-                acts_u16 = np.asarray(acts, dtype=np.uint16)
-                act_list.append(acts_u16)
-                prob_list.append(t_probs.astype(np.float32))
-                off_list.append(off_list[-1] + len(acts))
-                meta_list.append((
-                    0,
-                    1 if eng.can_offer_draw else 0,
-                    int(eng.steps_since_capture),
-                    int(eng.total_steps),
-                ))
+                act_list.append(acts.astype(np.uint16, copy=True))
+                prob_list.append(t_probs.astype(np.float32, copy=False))
+                off_list.append(off_list[-1] + int(acts.size))
 
-                # Sample rollout action (slight random spice broadens state coverage)
-                if rng.random() < cfg.explore_eps:
-                    chosen = acts[int(rng.integers(0, len(acts)))]
-                else:
-                    s_raw = raw * inv_t
-                    s_raw -= float(np.max(s_raw))
-                    s_exp = np.exp(np.clip(s_raw, -30.0, 0.0))
-                    s_probs = s_exp / float(np.sum(s_exp))
-                    chosen = acts[int(rng.choice(len(acts), p=s_probs))]
-                eng.apply_action(chosen)
+                no_cap_denom = 70.0 if gl_v4[i, 4] > 0.5 else 300.0
+                steps_since_cap = int(round(float(gl_v4[i, 5]) * no_cap_denom))
+                tot_steps = int(round(float(gl_v4[i, 6]) * 400.0))
+                meta_list.append((0, 1 if gl_v4[i, 33] > 0.5 else 0, steps_since_cap, tot_steps))
 
-            active = [gi for gi in active if not engines[gi].is_over]
+            filt_acts = np.concatenate(filt_chunks, axis=0) if filt_chunks else np.zeros((0,), dtype=np.uint16)
+            env.sample_and_step(
+                active, logits_pad.tobytes(), ACTION_SPACE_V4, filt_offs.tobytes(), filt_acts.tobytes(), float(temp)
+            )
+            active = env.active_indices()
             ply += 1
 
-        for eng in engines:
-            total_steps_sum += int(eng.total_steps)
+        for summ in env.game_summaries():
+            total_steps_sum += int(summ[3])
         games_done += n
-        if games_done % 512 == 0 or games_done == cfg.games:
-            dt = time.perf_counter() - t0
-            print(
-                f"  [Distill Rollout] {games_done}/{cfg.games} games | pos={len(val_list):,} | "
-                f"avg_len={total_steps_sum / games_done:.1f} | {games_done / max(1e-6, dt / 3600):.0f} g/h",
-                flush=True,
-            )
+        dt = time.perf_counter() - t0
+        print(
+            f"  [Distill Rollout] {games_done}/{cfg.games} games | pos={len(val_list):,} | "
+            f"avg_len={total_steps_sum / games_done:.1f} | {games_done / max(1e-6, dt / 3600):.0f} g/h",
+            flush=True,
+        )
 
     return {
         "sp": np.stack(sp_list, axis=0),
