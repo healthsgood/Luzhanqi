@@ -820,6 +820,8 @@ export class JunqiTransformer {
 
     const spStride = NEURAL_SPATIAL_CHANNELS * NEURAL_ROWS * NEURAL_COLS;
     const glStride = this.globalFeatures;
+    const callerGlStride = batchSize > 0 ? Math.floor(globalFeats.length / batchSize) : glStride;
+    const copyGl = Math.min(glStride, callerGlStride);
     const tokenInBuf = this.tokenInBuf;
     const glInBuf = this.glInBuf;
 
@@ -833,10 +835,14 @@ export class JunqiTransformer {
           tokenInBuf[dstBase + c] = this.isFp16 ? float16BitsToFloat32(float32ToFloat16Bits(val)) : val;
         }
       }
-      const glBase = b * glStride;
-      for (let i = 0; i < glStride; i++) {
+      const glBase = b * callerGlStride;
+      for (let i = 0; i < copyGl; i++) {
         const val = globalFeats[glBase + i];
         glInBuf[i] = this.isFp16 ? float16BitsToFloat32(float32ToFloat16Bits(val)) : val;
+      }
+      // Zero-pad trailing v4 mutual-draw features (indices 32..34) when caller provides v3 32-dim features
+      for (let i = copyGl; i < glStride; i++) {
+        glInBuf[i] = 0;
       }
 
       this.forwardSingle(

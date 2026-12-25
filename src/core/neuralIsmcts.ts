@@ -382,10 +382,11 @@ export class NeuralIsmcts {
         const glView = b === detCount ? globalBatch : globalBatch.subarray(0, b * NEURAL_GLOBAL_FEATURES);
         const evalOut = await evaluator(b, spView, glView);
 
+        const polStride = b > 0 ? Math.floor(evalOut.policyLogits.length / b) : NEURAL_ACTION_SPACE;
         for (let k = 0; k < b; k++) {
           trees[pendingTrees[k]].expandAndBackup(
             evalOut.policyLogits,
-            k * NEURAL_ACTION_SPACE,
+            k * polStride,
             evalOut.values[k]
           );
         }

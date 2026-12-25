@@ -167,7 +167,8 @@ while (( ran < MAX_STAGES )); do
   else
     "${train_cmd[@]}" 2>&1 | tee -a "$stage_dir/train.log"
 
-    # 1) Promotion gate: candidate(K=3) vs BEST_CKPT(K=3), 1000 paired games, anti-rep + mutual_draw
+    # 1) Promotion gate: candidate(K=3) vs BEST_CKPT(K=3), 1000 paired games, anti-rep, NO mutual draw
+    #    (avoids 35%-42% handshake draws compressing ELO_vs_BEST and hiding real breakthroughs like pg12)
     gate_json="$stage_dir/eval_vs_best.json"
     "$PY" -m junqi_zero.eval_v4 \
       --v4 "$cand_ckpt" \
@@ -175,16 +176,14 @@ while (( ran < MAX_STAGES )); do
       --loops 3 \
       --loops-b 3 \
       --skip-ladder \
-      --mutual-draw \
       --pairs "$EVAL_PAIRS" \
       --seed "$((9000 + stage * 50))" \
       --json-out "$gate_json" 2>&1 | tee -a "$stage_dir/eval.log"
 
     elo_vs_best="$(read_json_metric "$gate_json" "round(d['vs']['3']['elo'], 2)")"
     rep_vs_best="$(read_json_metric "$gate_json" "d['vs']['3']['rep']")"
-    mut_vs_best="$(read_json_metric "$gate_json" "d['vs']['3']['mutual']")"
 
-    # 2) Depth ladder check (K=1,3,6, mutual_draw + anti-rep)
+    # 2) Depth ladder check (K=1,3,6, mutual_draw + anti-rep) — also monitors mutual-draw rate
     ladder_json="$stage_dir/eval_ladder.json"
     "$PY" -m junqi_zero.eval_v4 \
       --v4 "$cand_ckpt" \
@@ -197,6 +196,7 @@ while (( ran < MAX_STAGES )); do
 
     elo_k6="$(read_json_metric "$ladder_json" "round(d['ladder']['6']['elo'], 2)")"
     elo_k1="$(read_json_metric "$ladder_json" "round(d['ladder']['1']['elo'], 2)")"
+    mut_vs_best="$(read_json_metric "$ladder_json" "d['ladder']['6']['mutual']")"
 
     # 3) Optional benchmark vs v3 teacher (g7_pg9_unlock, no mutual draw)
     elo_vs_teacher="NA"

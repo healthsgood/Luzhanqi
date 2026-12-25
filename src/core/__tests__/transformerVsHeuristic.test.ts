@@ -7,6 +7,7 @@ import {
   runTransformerVsHeuristicMatch
 } from '../arenaRunner';
 import { toFloat16Array, toFloat32Array } from '../float16';
+import { JunqiTransformer } from '../junqiTransformer';
 import {
   NEURAL_ACTION_SPACE,
   NEURAL_COLS,
@@ -18,26 +19,69 @@ import { NeuralEvaluator } from '../neuralIsmcts';
 
 const ALL_TIERS: HeuristicTierId[] = ['beginner', 'intermediate', 'peak', 'classic_mcts'];
 
+function padGlobalFeatures(batchSize: number, gl: Float32Array, targetDim: number): Float32Array {
+  const srcDim = batchSize > 0 ? Math.floor(gl.length / batchSize) : targetDim;
+  if (srcDim === targetDim) return gl;
+  const out = new Float32Array(batchSize * targetDim);
+  const copyLen = Math.min(srcDim, targetDim);
+  for (let b = 0; b < batchSize; b++) {
+    out.set(gl.subarray(b * srcDim, b * srcDim + copyLen), b * targetDim);
+  }
+  return out;
+}
+
 async function createNodeOnnxEvaluator(modelPath: string): Promise<{
   evaluator: NeuralEvaluator;
   isFp16: boolean;
+  label: string;
   dispose: () => Promise<void>;
 }> {
-  const ort = await import('onnxruntime-web');
   const buf = fs.readFileSync(modelPath);
+  const backendPref = (process.env.TRANSFORMER_BACKEND ?? 'auto').toLowerCase();
+  const loopsEnv = process.env.LOOPS ? Math.max(1, Number(process.env.LOOPS)) : null;
+
+  // Prefer pure-TS JunqiTransformer when explicitly requested, when LOOPS is specified,
+  // or when loading a v4 looped_transformer ONNX (enables dynamic runtime K from one compact file).
+  if (backendPref === 'ts' || loopsEnv !== null || backendPref === 'auto') {
+    try {
+      const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+      const engine = new JunqiTransformer(ab);
+      if (backendPref === 'ts' || loopsEnv !== null || engine.isLooped) {
+        if (loopsEnv !== null && engine.isLooped) {
+          engine.setLoops(loopsEnv);
+        }
+        const kTag = engine.isLooped ? ` looped K=${loopsEnv ?? 3}` : '';
+        return {
+          evaluator: async (batchSize, sp, gl) => engine.evaluate(batchSize, sp, gl),
+          isFp16: engine.isFp16,
+          label: `TS${kTag} (gl=${engine.globalFeatures})`,
+          dispose: async () => {}
+        };
+      }
+    } catch (err) {
+      if (backendPref === 'ts' || loopsEnv !== null) {
+        throw err;
+      }
+      // Fall through to onnxruntime-web in auto mode
+    }
+  }
+
+  const ort = await import('onnxruntime-web');
   const session = await ort.InferenceSession.create(buf, {
     executionProviders: ['wasm'],
     graphOptimizationLevel: 'all'
   });
 
   let useFp16 = false;
+  let glDim = NEURAL_GLOBAL_FEATURES;
   const runOnce = async (batchSize: number, sp: Float32Array, gl: Float32Array) => {
+    const glPadded = padGlobalFeatures(batchSize, gl, glDim);
     const spTensor = useFp16
       ? new ort.Tensor('float16', toFloat16Array(sp), [batchSize, NEURAL_SPATIAL_CHANNELS, NEURAL_ROWS, NEURAL_COLS])
       : new ort.Tensor('float32', sp, [batchSize, NEURAL_SPATIAL_CHANNELS, NEURAL_ROWS, NEURAL_COLS]);
     const glTensor = useFp16
-      ? new ort.Tensor('float16', toFloat16Array(gl), [batchSize, NEURAL_GLOBAL_FEATURES])
-      : new ort.Tensor('float32', gl, [batchSize, NEURAL_GLOBAL_FEATURES]);
+      ? new ort.Tensor('float16', toFloat16Array(glPadded), [batchSize, glDim])
+      : new ort.Tensor('float32', glPadded, [batchSize, glDim]);
     const out = await session.run({ spatial: spTensor, global_feats: glTensor });
     const rawPol = out.policy_logits ?? Object.values(out)[0];
     const rawVal = out.value ?? Object.values(out)[1];
@@ -47,25 +91,38 @@ async function createNodeOnnxEvaluator(modelPath: string): Promise<{
     };
   };
 
-  // Auto-detect FP32 vs FP16 model input dtype
-  try {
-    await runOnce(
-      1,
-      new Float32Array(NEURAL_SPATIAL_CHANNELS * NEURAL_ROWS * NEURAL_COLS),
-      new Float32Array(NEURAL_GLOBAL_FEATURES)
-    );
-  } catch {
-    useFp16 = true;
-    await runOnce(
-      1,
-      new Float32Array(NEURAL_SPATIAL_CHANNELS * NEURAL_ROWS * NEURAL_COLS),
-      new Float32Array(NEURAL_GLOBAL_FEATURES)
-    );
+  // Auto-detect FP32 vs FP16 and v3 (32) vs v4 (35) global_feats input shape
+  let detected = false;
+  const candidates: Array<[boolean, number]> = [
+    [false, NEURAL_GLOBAL_FEATURES],
+    [true, NEURAL_GLOBAL_FEATURES],
+    [false, 35],
+    [true, 35]
+  ];
+  for (const [fp16Flag, dim] of candidates) {
+    useFp16 = fp16Flag;
+    glDim = dim;
+    try {
+      await runOnce(
+        1,
+        new Float32Array(NEURAL_SPATIAL_CHANNELS * NEURAL_ROWS * NEURAL_COLS),
+        new Float32Array(dim)
+      );
+      detected = true;
+      break;
+    } catch {
+      // Try next (dtype, glDim) combination
+    }
+  }
+  if (!detected) {
+    await session.release();
+    throw new Error(`Unable to probe ONNX input dtype/shape for ${modelPath}`);
   }
 
   return {
     evaluator: runOnce,
     isFp16: useFp16,
+    label: `ORT-WASM (gl=${glDim})`,
     dispose: async () => {
       await session.release();
     }
@@ -146,11 +203,11 @@ describe('Transformer vs Heuristic 3-Tier Arena', () => {
             ));
       expect(tiers.length).toBeGreaterThan(0);
 
-      const { evaluator, isFp16, dispose } = await createNodeOnnxEvaluator(onnxModelPath!);
+      const { evaluator, isFp16, label, dispose } = await createNodeOnnxEvaluator(onnxModelPath!);
       const modeTag = sims === 0 ? 'PURE 0-SEARCH INTUITION' : `${dets} det x ${sims} sims ISMCTS`;
       const ruleTag = isUnlimited ? `Unlimited (max=${maxPlies})` : `70-step (max=${maxPlies})`;
       console.log(
-        `\n[Arena] Loaded ${onnxModelPath} (${isFp16 ? 'FP16' : 'FP32'}) | ${games} paired games/tier | ${modeTag} | rule=${ruleTag} | classic_mcts=${classicDets} det x ${classicSims} sims`
+        `\n[Arena] Loaded ${onnxModelPath} (${isFp16 ? 'FP16' : 'FP32'}, ${label}) | ${games} paired games/tier | ${modeTag} | rule=${ruleTag} | classic_mcts=${classicDets} det x ${classicSims} sims`
       );
 
       const summaries: ArenaMatchSummary[] = [];
