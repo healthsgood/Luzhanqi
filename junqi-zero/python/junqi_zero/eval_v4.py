@@ -169,10 +169,132 @@ def _pit_runners_pure(
     }
 
 
+def _pit_runner_vs_g7(
+    runner: MlxInferenceRunner,
+    cfg: ModelConfig,
+    loops: int | None,
+    g7_temp: float,
+    pairs: int,
+    seed: int = 9000,
+    max_total_steps: int = 400,
+    anti_rep_penalty: float = 0.1,
+) -> dict[str, float]:
+    """Paired evaluation against the built-in zero-cheating Rust Gen 7 heuristic (`teacher.rs`)."""
+    engines: list[_core.GameEngine] = []
+    a_is_p0: list[bool] = []
+    for i in range(pairs):
+        e1 = _core.GameEngine.new_sampled_rules(
+            seed=seed + i,
+            max_total_steps=max_total_steps,
+            mutual_draw=False,
+        )
+        e2 = e1.clone_engine()
+        engines.extend([e1, e2])
+        a_is_p0.extend([True, False])
+
+    active = list(range(len(engines)))
+    recent_moves: list[list[deque[int]]] = [[deque(maxlen=2), deque(maxlen=2)] for _ in range(len(engines))]
+    rng = np.random.default_rng(seed + 77)
+    use_v4 = int(getattr(cfg, "global_features", GLOBAL_FEATURES)) == GLOBAL_FEATURES_V4
+    gf_dim = GLOBAL_FEATURES_V4 if use_v4 else GLOBAL_FEATURES
+    use_loops = loops if cfg.arch == "looped_transformer" else None
+    ply = 0
+
+    while active:
+        grp_a = [i for i in active if (engines[i].current_turn == 0) == a_is_p0[i]]
+        grp_g7 = [i for i in active if (engines[i].current_turn == 0) != a_is_p0[i]]
+
+        if grp_a:
+            b = len(grp_a)
+            sp_np = np.empty((b, SPATIAL_CHANNELS, NODE_COUNT), dtype=np.float32)
+            gl_np = np.empty((b, gf_dim), dtype=np.float32)
+            legal_list: list[list[int]] = []
+            for i, gi in enumerate(grp_a):
+                eng = engines[gi]
+                s_flat, g_flat = eng.encode_observation_v4(sym=0) if use_v4 else eng.encode_observation(sym=0)
+                sp_np[i] = np.asarray(s_flat, dtype=np.float32).reshape(SPATIAL_CHANNELS, NODE_COUNT)
+                gl_np[i] = np.asarray(g_flat, dtype=np.float32)
+                legal_list.append([a for a in eng.legal_actions() if a < ACTION_SPACE])
+
+            logits_mx, vals_mx = runner.forward_with_loops(mx.array(sp_np), mx.array(gl_np), use_loops)
+            mx.eval(logits_mx, vals_mx)
+            pols = _logits_to_legal_policies(
+                np.asarray(logits_mx, dtype=np.float32),
+                np.asarray(vals_mx, dtype=np.float32),
+                legal_list,
+            )
+            for gi, (acts, probs, _) in zip(grp_a, pols):
+                if not acts:
+                    continue
+                turn_slot = engines[gi].current_turn
+                p_arr = np.asarray(probs, dtype=np.float32).copy()
+                if anti_rep_penalty < 1.0 and len(acts) > 1:
+                    hist = recent_moves[gi][turn_slot]
+                    if hist:
+                        penalized: set[int] = set()
+                        for prev_act in hist:
+                            if 0 <= prev_act < ACTION_SPACE:
+                                pf, pt = divmod(prev_act, NODE_COUNT)
+                                if pf != pt:
+                                    penalized.add(pt * NODE_COUNT + pf)
+                        if penalized:
+                            for ai, a_id in enumerate(acts):
+                                if a_id in penalized:
+                                    p_arr[ai] *= anti_rep_penalty
+                if ply < 12:
+                    p = np.power(np.maximum(p_arr, 1e-8), 1.0 / 0.35)
+                    p /= max(1e-8, float(p.sum()))
+                    act = acts[int(rng.choice(len(acts), p=p))]
+                else:
+                    act = acts[int(np.argmax(p_arr))]
+                recent_moves[gi][turn_slot].append(act)
+                engines[gi].apply_action(act)
+
+        for gi in grp_g7:
+            turn_slot = engines[gi].current_turn
+            hist = recent_moves[gi][turn_slot]
+            prev_mv = hist[-1] if hist else None
+            act = engines[gi].g7_action(prev_mv, float(g7_temp), seed * 10007 + gi * 31 + ply)
+            if act is not None:
+                recent_moves[gi][turn_slot].append(int(act))
+                engines[gi].apply_action(int(act))
+
+        active = [i for i in active if not engines[i].is_over]
+        ply += 1
+
+    a_w = g_w = dr = d_rep = d_nc = d_sc = 0
+    for i, eng in enumerate(engines):
+        if eng.phase in (1, 2):
+            if (eng.phase == 1) == a_is_p0[i]:
+                a_w += 1
+            else:
+                g_w += 1
+        else:
+            dr += 1
+            kind = _classify_draw(eng, max_total_steps)
+            if kind == "rep":
+                d_rep += 1
+            elif kind == "no_cap":
+                d_nc += 1
+            else:
+                d_sc += 1
+    tot = max(1, len(engines))
+    score = (a_w + 0.5 * dr) / tot
+    clamped = min(0.995, max(0.005, score))
+    elo = -400.0 * math.log10(1.0 / clamped - 1.0)
+    return {
+        "w": a_w, "l": g_w, "d": dr,
+        "rep": d_rep, "no_cap": d_nc, "step_cap": d_sc, "mutual": 0,
+        "score": score, "elo": elo,
+    }
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="Benchmark v4 Looped-Transformer depth ladder & head-to-head comparison")
     p.add_argument("--v4", required=True, help="Path to v4 looped_transformer .pt checkpoint")
     p.add_argument("--vs-v3", "--vs", dest="vs_ckpt", default="", help="Optional opponent .pt checkpoint (v3 or v4)")
+    p.add_argument("--vs-g7", action="store_true", help="Benchmark against built-in zero-cheating Rust Gen 7 heuristic")
+    p.add_argument("--g7-temp", type=float, default=0.0, help="G7 heuristic temperature (0.0=sharp champion, 0.35=medium, 0.85=weak)")
     p.add_argument("--loops", default="1,2,3,4,6", help="Loop counts K to evaluate")
     p.add_argument("--loops-b", type=int, default=None, help="Override opponent loop count K (defaults to cfg.default_loops)")
     p.add_argument("--ref-loop", type=int, default=3, help="Anchor loop count for ladder comparison")
@@ -247,6 +369,25 @@ def main() -> None:
             print(
                 f"  v4(K={k}) vs {tag_b}: W={res['w']} L={res['l']} D={res['d']} "
                 f"[rep={res['rep']}, nc={res['no_cap']}, mut={res['mutual']}] | "
+                f"Score={res['score']*100:.1f}% | ELO={res['elo']:+.1f} ({dt:.1f}s)"
+            )
+
+    if args.vs_g7:
+        g7_label = "sharp" if args.g7_temp <= 0.01 else f"temp={args.g7_temp}"
+        print(f"\n--- v4 vs Rust Gen 7 Heuristic ({g7_label}) ---")
+        summary["vs_g7"] = {}  # type: ignore[index]
+        for k in loops:
+            t0 = time.perf_counter()
+            res = _pit_runner_vs_g7(
+                v4_runner, v4_cfg, k, g7_temp=args.g7_temp,
+                pairs=args.pairs, seed=args.seed + 15000 + k * 100,
+                anti_rep_penalty=anti_rep,
+            )
+            dt = time.perf_counter() - t0
+            summary["vs_g7"][str(k)] = res  # type: ignore[index]
+            print(
+                f"  v4(K={k}) vs G7({g7_label}): W={res['w']} L={res['l']} D={res['d']} "
+                f"[rep={res['rep']}, nc={res['no_cap']}, sc={res['step_cap']}] | "
                 f"Score={res['score']*100:.1f}% | ELO={res['elo']:+.1f} ({dt:.1f}s)"
             )
 

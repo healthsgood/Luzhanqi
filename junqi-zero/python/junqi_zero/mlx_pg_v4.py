@@ -53,6 +53,7 @@ from .model import (
 _TIER_SELF = 0
 _TIER_RECENT = 1
 _TIER_MILESTONE = 2
+_TIER_G7 = 3
 
 
 @dataclass
@@ -98,6 +99,9 @@ class PGV4Config:
     fp16_rollout: bool = True
     bf16_train: bool = True
     mutual_draw: bool = True
+    contempt: float = 0.0
+    g7_pool_prob: float = 0.0
+    g7_sharp_frac: float = 0.60
 
 
 class ThreeTierOpponentPool:
@@ -204,17 +208,39 @@ def _collect_rollout_v4(
     opp_idx: list[int] = []
     opp_k: list[int] = []
     opp_wild: list[bool] = []
+    opp_g7_temp: list[float] = []
     learner_is_p0: list[bool] = []
     learner_k: list[int] = []
+    # Defragment GPU launches: pick 1 representative recent + 1 milestone snapshot per iteration
+    # (preserves full pool diversity across iterations while collapsing ~8 tiny batches into 2 big ones!).
+    active_rec_idx = int(rng.integers(0, len(opp_pool.recent_runners))) if opp_pool.recent_runners else -1
+    active_mile_idx = int(rng.integers(0, len(opp_pool.milestone_runners))) if opp_pool.milestone_runners else -1
+    sharp_cut = max(0.0, min(1.0, float(cfg.g7_sharp_frac)))
+    med_cut = sharp_cut + (1.0 - sharp_cut) * 0.625
     for i in range(n_games):
         lk = int(active_k) if active_k is not None else int(loop_choices[int(rng.integers(0, len(loop_choices)))])
         learner_k.append(lk)
-        tier, idx, ok, is_wild = opp_pool.sample_matchup(loop_choices, rng, active_k=active_k)
-        opp_tier.append(tier)
-        opp_idx.append(idx)
-        opp_k.append(ok)
-        opp_wild.append(is_wild)
-        learner_is_p0.append(True if tier == _TIER_SELF else bool((i + iter_seed) % 2 == 0))
+        if cfg.g7_pool_prob > 0.0 and rng.random() < cfg.g7_pool_prob:
+            u = float(rng.random())
+            g7_t = 0.0 if u < sharp_cut else (0.35 if u < med_cut else 0.85)
+            opp_tier.append(_TIER_G7)
+            opp_idx.append(0)
+            opp_k.append(lk)
+            opp_wild.append(g7_t >= 0.7)
+            opp_g7_temp.append(g7_t)
+            learner_is_p0.append(bool((i + iter_seed) % 2 == 0))
+        else:
+            tier, idx, ok, is_wild = opp_pool.sample_matchup(loop_choices, rng, active_k=active_k)
+            if tier == _TIER_RECENT and active_rec_idx >= 0:
+                idx = active_rec_idx
+            elif tier == _TIER_MILESTONE and active_mile_idx >= 0:
+                idx = active_mile_idx
+            opp_tier.append(tier)
+            opp_idx.append(idx)
+            opp_k.append(ok)
+            opp_wild.append(is_wild)
+            opp_g7_temp.append(0.0)
+            learner_is_p0.append(True if tier == _TIER_SELF else bool((i + iter_seed) % 2 == 0))
 
     trajs: list[list[list[tuple[np.ndarray, np.ndarray, np.ndarray, int, float, float, int]]]] = [
         [[], []] for _ in range(n_games)
@@ -227,12 +253,17 @@ def _collect_rollout_v4(
         learner_by_k: dict[int, tuple[list[int], list[int]]] = {}
         # Group opponents by (tier, runner_idx, k, is_wild) for maximally batched GPU calls
         opp_groups: dict[tuple[int, int, int, bool], list[int]] = {}
+        g7_games: list[int] = []
+        g7_temps: list[float] = []
         for gi, turn in zip(active, turns):
             tr = opp_tier[gi]
             if tr == _TIER_SELF or (turn == 0) == learner_is_p0[gi]:
                 bucket = learner_by_k.setdefault(learner_k[gi], ([], []))
                 bucket[0].append(gi)
                 bucket[1].append(turn)
+            elif tr == _TIER_G7:
+                g7_games.append(gi)
+                g7_temps.append(opp_g7_temp[gi])
             else:
                 key = (tr, opp_idx[gi], opp_k[gi], opp_wild[gi])
                 opp_groups.setdefault(key, []).append(gi)
@@ -323,6 +354,9 @@ def _collect_rollout_v4(
             o_temp = wild_temp if is_wild else std_o_temp
             env.sample_and_step(grp, logits_np.tobytes(), ACTION_SPACE_V4, off_bytes, act_bytes, o_temp)
 
+        if g7_games:
+            env.step_g7(g7_games, g7_temps)
+
         active = env.active_indices()
         ply += 1
 
@@ -340,6 +374,7 @@ def _collect_rollout_v4(
     total_steps_sum = 0
     rec_w = rec_l = rec_d = 0
     mile_w = mile_l = mile_d = 0
+    g7_w = g7_l = g7_d = 0
     wild_games = 0
 
     for gi, (phase, _win_cause, draw_cause, total_steps, z0, z1) in enumerate(summaries):
@@ -354,6 +389,9 @@ def _collect_rollout_v4(
                 draw_mut += 1
             else:
                 draw_sc += 1
+            if cfg.contempt != 0.0:
+                z0 = -float(cfg.contempt)
+                z1 = -float(cfg.contempt)
 
         tr = opp_tier[gi]
         if tr == _TIER_RECENT:
@@ -374,6 +412,14 @@ def _collect_rollout_v4(
                     mile_l += 1
             else:
                 mile_d += 1
+        elif tr == _TIER_G7:
+            if phase in (1, 2):
+                if (phase == 1) == learner_is_p0[gi]:
+                    g7_w += 1
+                else:
+                    g7_l += 1
+            else:
+                g7_d += 1
 
         for slot, z in ((0, float(z0)), (1, float(z1))):
             t_list = trajs[gi][slot]
@@ -431,6 +477,9 @@ def _collect_rollout_v4(
         "mile_w": float(mile_w),
         "mile_l": float(mile_l),
         "mile_d": float(mile_d),
+        "g7_w": float(g7_w),
+        "g7_l": float(g7_l),
+        "g7_d": float(g7_d),
         "wild_games": float(wild_games),
     }
     return batch, stats
@@ -675,8 +724,9 @@ def pg_v4_train_loop(cfg: PGV4Config) -> Path:
             f"tr={tr_sec:.1f}s ({steps_done}st) | lr={cur_lr:.2e} | pol={pl_s/denom:+.4f} val={vl_s/denom:.4f} "
             f"kl={kl_s/denom:.4f} ent={ent_s/denom:.3f} clip={cf_s/denom:.2f} | "
             f"vsRec={int(stats['rec_w'])}/{int(stats['rec_l'])}/{int(stats['rec_d'])} "
-            f"vsMile={int(stats['mile_w'])}/{int(stats['mile_l'])}/{int(stats['mile_d'])}(w={int(stats['wild_games'])}) | "
-            f"mem={mem_mb:.0f}MB | {gph:.0f} g/h",
+            f"vsMile={int(stats['mile_w'])}/{int(stats['mile_l'])}/{int(stats['mile_d'])}(w={int(stats['wild_games'])}) "
+            + (f"vsG7={int(stats['g7_w'])}/{int(stats['g7_l'])}/{int(stats['g7_d'])} " if cfg.g7_pool_prob > 0.0 else "")
+            + f"| mem={mem_mb:.0f}MB | {gph:.0f} g/h",
             flush=True,
         )
 
@@ -751,6 +801,9 @@ def parse_args() -> PGV4Config:
     p.add_argument("--no-fp16-rollout", action="store_true")
     p.add_argument("--no-bf16-train", action="store_true")
     p.add_argument("--no-mutual-draw", action="store_true", help="Mask mutual-draw actions during rollout & eval so games play out endgames")
+    p.add_argument("--contempt", type=float, default=0.0, help="Draw reward penalty (e.g. 0.25 maps draw z=0 -> -0.25 to break 70-step draws)")
+    p.add_argument("--g7-pool-prob", type=float, default=0.0, help="Fraction of rollout games vs built-in pure-Rust Gen 7 heuristic (sharp/med/weak mix)")
+    p.add_argument("--g7-sharp-frac", type=float, default=0.60, help="Share of G7 games played at sharp temp=0.0 (remainder split med/weak)")
     args = p.parse_args()
     return PGV4Config(
         resume=args.resume,
@@ -793,6 +846,9 @@ def parse_args() -> PGV4Config:
         fp16_rollout=not args.no_fp16_rollout,
         bf16_train=not args.no_bf16_train,
         mutual_draw=not args.no_mutual_draw,
+        contempt=args.contempt,
+        g7_pool_prob=args.g7_pool_prob,
+        g7_sharp_frac=args.g7_sharp_frac,
     )
 
 

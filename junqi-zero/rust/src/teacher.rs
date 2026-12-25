@@ -1006,6 +1006,9 @@ fn qsearch_caps(
         .legal_actions()
         .into_iter()
         .filter(|&a| {
+            if (a as usize) >= crate::engine::ACTION_SPACE {
+                return false;
+            }
             let f = (a as usize) / NODE_COUNT;
             let t = (a as usize) % NODE_COUNT;
             if f == t {
@@ -1088,7 +1091,8 @@ pub fn score_legal_actions_zero_cheating(
     state: &GameState,
     prev_move_for_turn: Option<u16>,
 ) -> (Vec<u16>, Vec<f32>) {
-    let legal = state.legal_actions();
+    let mut legal = state.legal_actions();
+    legal.retain(|&a| (a as usize) < crate::engine::ACTION_SPACE);
     if legal.is_empty() {
         return (legal, Vec::new());
     }
@@ -1134,6 +1138,9 @@ pub fn score_legal_actions_zero_cheating(
 
         let mut worst_for_me = eval_public_position_v2(&nxt, my_side);
         for ea in nxt.legal_actions() {
+            if (ea as usize) >= crate::engine::ACTION_SPACE {
+                continue;
+            }
             let ef = (ea as usize) / NODE_COUNT;
             let et = (ea as usize) % NODE_COUNT;
             if ef == et || nxt.board[et].is_none() {
@@ -1145,6 +1152,9 @@ pub fn score_legal_actions_zero_cheating(
                 if after_e.phase == GamePhase::Playing {
                     let mut best_re = ev_me;
                     for ra in after_e.legal_actions() {
+                        if (ra as usize) >= crate::engine::ACTION_SPACE {
+                            continue;
+                        }
                         let rf = (ra as usize) / NODE_COUNT;
                         let rt = (ra as usize) % NODE_COUNT;
                         if rf != rt && rt == et {

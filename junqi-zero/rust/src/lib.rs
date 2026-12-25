@@ -182,6 +182,36 @@ impl PyGameEngine {
     fn sym_action(action_id: u16, sym: u8) -> u16 {
         GameState::sym_action(action_id, sym)
     }
+
+    /// Pick a move using the built-in zero-cheating LLM-evolved Gen 7 heuristic champion (`teacher.rs`).
+    /// `temperature <= 0.01` = greedy argmax; higher = softer/weaker heuristic play.
+    #[pyo3(signature = (prev_move=None, temperature=0.0, seed=1234))]
+    fn g7_action(&self, prev_move: Option<u16>, temperature: f32, seed: u64) -> Option<u16> {
+        let (acts, scores) = crate::teacher::score_legal_actions_zero_cheating(&self.state, prev_move);
+        if acts.is_empty() {
+            return None;
+        }
+        if temperature <= 0.01 || acts.len() == 1 {
+            let mut best = 0usize;
+            for i in 1..scores.len() {
+                if scores[i] > scores[best] {
+                    best = i;
+                }
+            }
+            return Some(acts[best]);
+        }
+        let probs = crate::teacher::scores_to_probs(&scores, temperature);
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+        let r: f32 = rng.gen();
+        let mut acc = 0.0f32;
+        for (i, &p) in probs.iter().enumerate() {
+            acc += p;
+            if acc >= r {
+                return Some(acts[i]);
+            }
+        }
+        acts.last().copied()
+    }
 }
 
 #[pyclass(name = "BatchedIsmcts")]
@@ -469,6 +499,90 @@ impl PyPgEnvBatch {
             PyBytes::new(py, ch_bytes),
             PyBytes::new(py, f32_slice_as_bytes(&old_lps)),
         )
+    }
+
+    /// Step a batch of games using the built-in zero-cheating Gen 7 heuristic (`teacher.rs`),
+    /// parallelized across CPU cores via zero-dependency `std::thread::scope` (no `unsafe`, no Mutex).
+    /// `temps[k] <= 0.01` = sharp greedy G7; higher values (e.g. 0.4 / 0.9) = medium / weak noisy G7.
+    /// Zero GPU cost!
+    fn step_g7(&mut self, py: Python<'_>, indices: Vec<usize>, temps: Vec<f32>) -> Vec<i32> {
+        let n = indices.len();
+        let mut chosen = vec![-1i32; n];
+        if n == 0 {
+            return chosen;
+        }
+        let base_seed: u64 = self.rng.gen();
+        let states_ref = &self.states;
+        let eval_one = |k: usize, gi: usize| -> i32 {
+            let st = &states_ref[gi];
+            if st.phase != GamePhase::Playing {
+                return -1;
+            }
+            let (acts, scores) = crate::teacher::score_legal_actions_zero_cheating(st, None);
+            if acts.is_empty() {
+                return -1;
+            }
+            let temp = temps.get(k).copied().unwrap_or(0.0);
+            let act_u16 = if temp <= 0.01 || acts.len() == 1 {
+                let mut best = 0usize;
+                for i in 1..scores.len() {
+                    if scores[i] > scores[best] {
+                        best = i;
+                    }
+                }
+                acts[best]
+            } else {
+                let probs = crate::teacher::scores_to_probs(&scores, temp);
+                let mut local_rng = Xoshiro256PlusPlus::seed_from_u64(
+                    base_seed ^ (gi as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (k as u64),
+                );
+                let r: f32 = local_rng.gen();
+                let mut acc = 0.0f32;
+                let mut pick = acts.len() - 1;
+                for (i, &p) in probs.iter().enumerate() {
+                    acc += p;
+                    if acc >= r {
+                        pick = i;
+                        break;
+                    }
+                }
+                acts[pick]
+            };
+            act_u16 as i32
+        };
+
+        py.allow_threads(|| {
+            if n < 8 {
+                for (k, &gi) in indices.iter().enumerate() {
+                    chosen[k] = eval_one(k, gi);
+                }
+            } else {
+                let avail = std::thread::available_parallelism()
+                    .map(|p| p.get())
+                    .unwrap_or(4);
+                let n_threads = avail.min(12).min((n + 3) / 4).max(1);
+                let chunk_sz = (n + n_threads - 1) / n_threads;
+                std::thread::scope(|s| {
+                    for (t_idx, out_chunk) in chosen.chunks_mut(chunk_sz).enumerate() {
+                        let start = t_idx * chunk_sz;
+                        let idx_chunk = &indices[start..start + out_chunk.len()];
+                        s.spawn(move || {
+                            for (off, &gi) in idx_chunk.iter().enumerate() {
+                                out_chunk[off] = eval_one(start + off, gi);
+                            }
+                        });
+                    }
+                });
+            }
+        });
+
+        for (k, &gi) in indices.iter().enumerate() {
+            let a = chosen[k];
+            if a >= 0 {
+                self.states[gi].apply_action(a as u16);
+            }
+        }
+        chosen
     }
 
     /// Return per-game terminal summary tuples:
