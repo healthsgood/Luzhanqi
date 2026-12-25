@@ -234,18 +234,21 @@ class MlxJunqiZeroNet(nn.Module):
         self.rel_policy_bias = nn.Embedding(NUM_GRAPH_RELATIONS, 1)
         self.rel_policy_bias.weight = mx.zeros((NUM_GRAPH_RELATIONS, 1), dtype=mx.float32)
 
+        vnd = int(getattr(self.cfg, "val_node_dim", 24))
+        vfh = int(getattr(self.cfg, "val_fc_hidden", 128))
+        self._val_node_dim = vnd
         self.val_node = nn.Sequential(
-            nn.Linear(c, 24),
+            nn.Linear(c, vnd),
             nn.SiLU(),
         )
         self.val_fc = nn.Sequential(
-            nn.Linear(24 * NODE_COUNT + gh, 128),
+            nn.Linear(vnd * NODE_COUNT + gh, vfh),
             nn.SiLU(),
-            nn.Linear(128, 1),
+            nn.Linear(vfh, 1),
         )
         self.enable_mutual_draw = bool(getattr(self.cfg, "enable_mutual_draw", False))
         if self.enable_mutual_draw:
-            self.draw_head = nn.Linear(128, 3)
+            self.draw_head = nn.Linear(vfh, 3)
 
         # Non-trainable structural constants (stored outside parameter tree via leading underscore)
         rel_np = build_junqi_relation_matrix().numpy().astype(np.int32)
@@ -310,7 +313,7 @@ class MlxJunqiZeroNet(nn.Module):
         policy_logits = policy_2d.reshape(b, ACTION_SPACE)
 
         # Value Head (+ optional native mutual-draw head sharing pooled hidden state)
-        v = self.val_node(tokens).reshape(b, 24 * NODE_COUNT)
+        v = self.val_node(tokens).reshape(b, self._val_node_dim * NODE_COUNT)
         v = mx.concatenate([v, g], axis=1)
         h_val = self.val_fc.layers[1](self.val_fc.layers[0](v))
         value = mx.tanh(self.val_fc.layers[2](h_val))[:, 0]
