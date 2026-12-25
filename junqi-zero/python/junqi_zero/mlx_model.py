@@ -122,11 +122,16 @@ class MlxGraphTransformerBlock(nn.Module):
         # None = follow JUNQI_MSL_FUSED env / mlx_fused_kernels.FUSED_MSL_DEFAULT. Resolved at trace time.
         self.use_fused_msl: bool | None = None
 
-    def _fused_call(self, x: mx.array, g: mx.array, rel_idx: mx.array) -> mx.array:
-        """Same math as the reference path with 2 fused Metal kernels (keeping MLX steel GEMMs)."""
-        adaln_out = self.adaln(g)  # (B, 4D)
-        g1, b1, g2, b2 = mx.split(adaln_out, 4, axis=-1)  # strided (B, D) views, read in-kernel via strides
-        h = fused_adaln_rms_norm(x, self.norm1.weight, g1, b1, self.norm1.eps)
+    def _fused_call(self, x: mx.array, g: mx.array, rel_idx: mx.array, use_adaln: bool = True) -> mx.array:
+        """Same math as the reference path with fused Metal kernels (decoupled attn / adaln)."""
+        if use_adaln:
+            adaln_out = self.adaln(g)  # (B, 4D)
+            g1, b1, g2, b2 = mx.split(adaln_out, 4, axis=-1)  # strided (B, D) views, read in-kernel via strides
+            h = fused_adaln_rms_norm(x, self.norm1.weight, g1, b1, self.norm1.eps)
+        else:
+            adaln_out = self.adaln(g)[:, None, :]  # (B, 1, 4D)
+            g1, b1, g2, b2 = mx.split(adaln_out, 4, axis=-1)
+            h = self.norm1(x) * (1.0 + 0.25 * mx.tanh(g1)) + 0.25 * b1
         attn = fused_qknorm_graph_attn(
             self.qkv(h),
             self.q_norm.weight,
@@ -137,17 +142,19 @@ class MlxGraphTransformerBlock(nn.Module):
             eps=self.q_norm.eps,
         )
         x = x + self.proj(attn)
-        h2 = fused_adaln_rms_norm(x, self.norm2.weight, g2, b2, self.norm2.eps)
+        if use_adaln:
+            h2 = fused_adaln_rms_norm(x, self.norm2.weight, g2, b2, self.norm2.eps)
+        else:
+            h2 = self.norm2(x) * (1.0 + 0.25 * mx.tanh(g2)) + 0.25 * b2
         return x + self.ffn(h2)
 
     def __call__(self, x: mx.array, g: mx.array, rel_idx: mx.array) -> mx.array:
         b, n, d = x.shape
-        if (
-            fused_msl_enabled(self.use_fused_msl)
-            and attn_supported(n, d, self.num_heads)
-            and adaln_supported(d)
-        ):
-            return self._fused_call(x, g, rel_idx)
+        use_msl = fused_msl_enabled(self.use_fused_msl)
+        use_attn = use_msl and attn_supported(n, d, self.num_heads)
+        use_adaln = use_msl and adaln_supported(d)
+        if use_attn:
+            return self._fused_call(x, g, rel_idx, use_adaln=use_adaln)
         adaln_out = self.adaln(g)[:, None, :]  # (B, 1, 4D)
         g1, b1, g2, b2 = mx.split(adaln_out, 4, axis=-1)
 

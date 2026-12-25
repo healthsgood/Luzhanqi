@@ -96,6 +96,7 @@ class PGV4Config:
     seed: int = 2026
     fp16_rollout: bool = True
     bf16_train: bool = True
+    mutual_draw: bool = True
 
 
 class ThreeTierOpponentPool:
@@ -241,10 +242,28 @@ def _collect_rollout_v4(
             sp_bytes, gl_bytes, off_bytes, act_bytes = env.encode_batch(grp)
             sp_np = np.frombuffer(sp_bytes, dtype=np.float32).reshape(b, SPATIAL_CHANNELS, NODE_COUNT)
             gl_np = np.frombuffer(gl_bytes, dtype=np.float32).reshape(b, GLOBAL_FEATURES_V4)
+            if not cfg.mutual_draw:
+                gl_np = gl_np.copy()
+                gl_np[:, 32:35] = 0.0
+                raw_offs = np.frombuffer(off_bytes, dtype=np.uint32)
+                raw_acts = np.frombuffer(act_bytes, dtype=np.uint16)
+                f_offs = np.empty((b + 1,), dtype=np.uint32)
+                f_offs[0] = 0
+                f_chunks: list[np.ndarray] = []
+                for idx_in in range(b):
+                    sub_a = raw_acts[int(raw_offs[idx_in]) : int(raw_offs[idx_in + 1])]
+                    sub_a = sub_a[sub_a < ACTION_SPACE]
+                    f_chunks.append(sub_a)
+                    f_offs[idx_in + 1] = f_offs[idx_in] + sub_a.size
+                off_bytes = f_offs.tobytes()
+                act_bytes = (np.concatenate(f_chunks, axis=0) if f_chunks else np.zeros((0,), dtype=np.uint16)).tobytes()
             logits_mx, vals_mx = learner_runner.forward_with_loops(mx.array(sp_np), mx.array(gl_np), k)
             mx.eval(logits_mx, vals_mx)
             logits_np = np.asarray(logits_mx, dtype=np.float32)
             vals_np = np.asarray(vals_mx, dtype=np.float32)
+            if not cfg.mutual_draw:
+                logits_np = logits_np.copy()
+                logits_np[:, ACTION_SPACE:] = -1e9
             ch_bytes, lp_bytes = env.sample_and_step(
                 grp, logits_np.tobytes(), ACTION_SPACE_V4, off_bytes, act_bytes, temp
             )
@@ -278,10 +297,28 @@ def _collect_rollout_v4(
             sp_bytes, gl_bytes, off_bytes, act_bytes = env.encode_batch(grp)
             sp_np = np.frombuffer(sp_bytes, dtype=np.float32).reshape(b, SPATIAL_CHANNELS, NODE_COUNT)
             gl_np = np.frombuffer(gl_bytes, dtype=np.float32).reshape(b, GLOBAL_FEATURES_V4)
+            if not cfg.mutual_draw:
+                gl_np = gl_np.copy()
+                gl_np[:, 32:35] = 0.0
+                raw_offs = np.frombuffer(off_bytes, dtype=np.uint32)
+                raw_acts = np.frombuffer(act_bytes, dtype=np.uint16)
+                f_offs = np.empty((b + 1,), dtype=np.uint32)
+                f_offs[0] = 0
+                f_chunks = []
+                for idx_in in range(b):
+                    sub_a = raw_acts[int(raw_offs[idx_in]) : int(raw_offs[idx_in + 1])]
+                    sub_a = sub_a[sub_a < ACTION_SPACE]
+                    f_chunks.append(sub_a)
+                    f_offs[idx_in + 1] = f_offs[idx_in] + sub_a.size
+                off_bytes = f_offs.tobytes()
+                act_bytes = (np.concatenate(f_chunks, axis=0) if f_chunks else np.zeros((0,), dtype=np.uint16)).tobytes()
             runner = opp_pool.get_runner(tr, oi)
             logits_mx, _ = runner.forward_with_loops(mx.array(sp_np), mx.array(gl_np), k)
             mx.eval(logits_mx)
             logits_np = np.asarray(logits_mx, dtype=np.float32)
+            if not cfg.mutual_draw:
+                logits_np = logits_np.copy()
+                logits_np[:, ACTION_SPACE:] = -1e9
             o_temp = wild_temp if is_wild else std_o_temp
             env.sample_and_step(grp, logits_np.tobytes(), ACTION_SPACE_V4, off_bytes, act_bytes, o_temp)
 
@@ -658,7 +695,7 @@ def pg_v4_train_loop(cfg: PGV4Config) -> Path:
             res = _pit_runners_pure(
                 learner_runner, model_cfg, model_cfg.default_loops,
                 anchor_runner, model_cfg, model_cfg.default_loops,
-                pairs=cfg.eval_pairs, seed=91000 + it, mutual_draw=True,
+                pairs=cfg.eval_pairs, seed=91000 + it, mutual_draw=cfg.mutual_draw,
             )
             print(
                 f"  --> [vs Anchor K={model_cfg.default_loops} {cfg.eval_pairs*2}g] "
@@ -712,6 +749,7 @@ def parse_args() -> PGV4Config:
     p.add_argument("--seed", type=int, default=2026)
     p.add_argument("--no-fp16-rollout", action="store_true")
     p.add_argument("--no-bf16-train", action="store_true")
+    p.add_argument("--no-mutual-draw", action="store_true", help="Mask mutual-draw actions during rollout & eval so games play out endgames")
     args = p.parse_args()
     return PGV4Config(
         resume=args.resume,
@@ -753,6 +791,7 @@ def parse_args() -> PGV4Config:
         seed=args.seed,
         fp16_rollout=not args.no_fp16_rollout,
         bf16_train=not args.no_bf16_train,
+        mutual_draw=not args.no_mutual_draw,
     )
 
 
