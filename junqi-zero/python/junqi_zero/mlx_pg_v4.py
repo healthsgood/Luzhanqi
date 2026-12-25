@@ -78,6 +78,7 @@ class PGV4Config:
     opening_temp: float = 1.0
     opening_plies: int = 8
     loop_choices: str = "1,2,3,4,6"
+    k_per_iter: int = 1  # 1 = rotate 1 shared K/iter (eliminates 5x rollout fragmentation); 0 = mix all K per game
     # 3-tier league opponent pool (remaining share = self-play = 1 - recent - milestone)
     recent_pool_prob: float = 0.30
     recent_pool_size: int = 4
@@ -117,8 +118,13 @@ class ThreeTierOpponentPool:
         self,
         loop_choices: list[int],
         rng: np.random.Generator,
+        active_k: int | None = None,
     ) -> tuple[int, int, int, bool]:
-        """Return `(tier, runner_idx, opp_k, is_wildcard)` for one rollout game."""
+        """Return `(tier, runner_idx, opp_k, is_wildcard)` for one rollout game.
+
+        When `active_k` is provided (`k_per_iter=1`), standard opponents share `active_k` so
+        rollout GPU calls stay maximally batched; wildcards still use `min(loop_choices)` (weak).
+        """
         u = float(rng.random())
         rec_p = max(0.0, float(self.cfg.recent_pool_prob))
         mile_p = max(0.0, float(self.cfg.milestone_pool_prob))
@@ -130,7 +136,7 @@ class ThreeTierOpponentPool:
         # If recent ring is not populated yet (before first snapshot), divert its share to milestones.
         if u < rec_p and self.recent_runners:
             idx = int(rng.integers(0, len(self.recent_runners)))
-            k = int(loop_choices[int(rng.integers(0, len(loop_choices)))])
+            k = int(active_k) if active_k is not None else int(loop_choices[int(rng.integers(0, len(loop_choices)))])
             return _TIER_RECENT, idx, k, False
 
         if u < rec_p + mile_p and self.milestone_runners:
@@ -140,7 +146,7 @@ class ThreeTierOpponentPool:
                 # Weak / chaotic wildcard: minimum thinking depth K + high sampling temperature
                 k = int(min(loop_choices))
             else:
-                k = int(loop_choices[int(rng.integers(0, len(loop_choices)))])
+                k = int(active_k) if active_k is not None else int(loop_choices[int(rng.integers(0, len(loop_choices)))])
             return _TIER_MILESTONE, idx, k, is_wild
 
         return _TIER_SELF, -1, 0, False
@@ -186,6 +192,7 @@ def _collect_rollout_v4(
     loop_choices: list[int],
     iter_seed: int,
     rng: np.random.Generator,
+    active_k: int | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, float]]:
     """Zero-copy Rust `PgEnvBatch(mutual_draw=True)` rollout with 3-tier league & compact CSR masks."""
     n_games = cfg.parallel_games
@@ -198,8 +205,9 @@ def _collect_rollout_v4(
     learner_is_p0: list[bool] = []
     learner_k: list[int] = []
     for i in range(n_games):
-        learner_k.append(int(loop_choices[int(rng.integers(0, len(loop_choices)))]))
-        tier, idx, ok, is_wild = opp_pool.sample_matchup(loop_choices, rng)
+        lk = int(active_k) if active_k is not None else int(loop_choices[int(rng.integers(0, len(loop_choices)))])
+        learner_k.append(lk)
+        tier, idx, ok, is_wild = opp_pool.sample_matchup(loop_choices, rng, active_k=active_k)
         opp_tier.append(tier)
         opp_idx.append(idx)
         opp_k.append(ok)
@@ -518,8 +526,11 @@ def pg_v4_train_loop(cfg: PGV4Config) -> Path:
         lr_arr = mx.array(cur_lr, dtype=mx.float32)
         learner_runner.sync_from(model)
 
+        active_k = loop_choices[(it - 1) % len(loop_choices)] if cfg.k_per_iter == 1 else None
         t0 = time.perf_counter()
-        batch, stats = _collect_rollout_v4(learner_runner, opp_pool, cfg, loop_choices, cfg.seed + it, rng)
+        batch, stats = _collect_rollout_v4(
+            learner_runner, opp_pool, cfg, loop_choices, cfg.seed + it, rng, active_k=active_k
+        )
         roll_sec = time.perf_counter() - t0
         total_games += int(stats["games"])
 
@@ -619,8 +630,9 @@ def pg_v4_train_loop(cfg: PGV4Config) -> Path:
         elapsed_h = (time.perf_counter() - run_start) / 3600.0
         gph = total_games / max(1e-6, elapsed_h)
         mem_mb = (mx.get_active_memory() + mx.get_cache_memory()) / (1024 * 1024)
+        k_tag = f"K={active_k}" if active_k is not None else "K=mix"
         print(
-            f"[v4 PG {it:04d}/{cfg.iterations:04d}] roll={roll_sec:.1f}s ({int(stats['samples'])} pos, avg={stats['avg_len']:.1f}, "
+            f"[v4 PG {it:04d}/{cfg.iterations:04d} {k_tag}] roll={roll_sec:.1f}s ({int(stats['samples'])} pos, avg={stats['avg_len']:.1f}, "
             f"D={int(stats['draws'])}[r={int(stats['draw_rep'])},nc={int(stats['draw_no_cap'])},sc={int(stats['draw_step_cap'])},mut={int(stats['draw_mutual'])}]) | "
             f"tr={tr_sec:.1f}s ({steps_done}st) | lr={cur_lr:.2e} | pol={pl_s/denom:+.4f} val={vl_s/denom:.4f} "
             f"kl={kl_s/denom:.4f} ent={ent_s/denom:.3f} clip={cf_s/denom:.2f} | "
@@ -682,6 +694,7 @@ def parse_args() -> PGV4Config:
     p.add_argument("--opening-temp", type=float, default=1.0)
     p.add_argument("--opening-plies", type=int, default=8)
     p.add_argument("--loop-choices", default="1,2,3,4,6")
+    p.add_argument("--k-per-iter", type=int, default=1, help="1 = rotate one shared K per iter (fast full batches); 0 = mix all K per game")
     # 3-tier league opponent pool
     p.add_argument("--recent-pool-prob", type=float, default=0.30)
     p.add_argument("--recent-pool-size", type=int, default=4)
@@ -723,6 +736,7 @@ def parse_args() -> PGV4Config:
         opening_temp=args.opening_temp,
         opening_plies=args.opening_plies,
         loop_choices=args.loop_choices,
+        k_per_iter=args.k_per_iter,
         recent_pool_prob=args.recent_pool_prob,
         recent_pool_size=args.recent_pool_size,
         snapshot_every=args.snapshot_every,

@@ -130,3 +130,10 @@ def test_collect_rollout_v4_zero_copy_rust_batch_and_csr() -> None:
     assert stats["rec_w"] + stats["rec_l"] + stats["rec_d"] <= 16.0
     assert stats["mile_w"] + stats["mile_l"] + stats["mile_d"] <= 16.0
     assert stats["wild_games"] <= stats["mile_w"] + stats["mile_l"] + stats["mile_d"]
+
+    # Also verify k_per_iter=1 mode: all learner samples share active_k=6 while wildcards stay at K=min=1.
+    batch_k6, _ = _collect_rollout_v4(learner, pool, cfg, [1, 2, 3, 4, 6], iter_seed=202, rng=rng, active_k=6)
+    assert set(np.unique(batch_k6["k"])) == {6}
+    tr, _idx, ok, is_wild = pool.sample_matchup([1, 2, 3, 4, 6], rng, active_k=6)
+    if tr != _TIER_SELF:
+        assert ok == (1 if is_wild else 6)
