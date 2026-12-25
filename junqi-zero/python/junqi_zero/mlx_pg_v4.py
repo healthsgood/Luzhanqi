@@ -42,6 +42,7 @@ from .mlx_model import (
 from .mlx_pg import _compute_gae
 from .mlx_train import MlxHybridMuonAdamW, MlxInferenceRunner
 from .model import (
+    ACTION_SPACE,
     ACTION_SPACE_V4,
     GLOBAL_FEATURES_V4,
     NODE_COUNT,
@@ -449,7 +450,7 @@ def pg_v4_train_loop(cfg: PGV4Config) -> Path:
     print(
         f"[v4 PG] Loaded {cfg.resume} (iter={start_iter}) | "
         f"{model_cfg.num_prelude}+{model_cfg.num_loop_blocks}xK+{model_cfg.num_postlude} d={model_cfg.channels} "
-        f"| Params={count_mlx_parameters(model):,} | loop_choices={loop_choices} | MUTUAL DRAW ON | "
+        f"| Params={count_mlx_parameters(model):,} | loop_choices={loop_choices} | MUTUAL DRAW {'ON' if cfg.mutual_draw else 'OFF'} | "
         f"League={self_p*100:.0f}%/{cfg.recent_pool_prob*100:.0f}%/{cfg.milestone_pool_prob*100:.0f}% "
         f"(wild={cfg.wildcard_prob*100:.0f}%@T={cfg.wildcard_temp})",
         flush=True,
