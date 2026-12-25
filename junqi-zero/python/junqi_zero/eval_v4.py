@@ -10,7 +10,10 @@ Evaluates:
 from __future__ import annotations
 
 import argparse
+from collections import deque
+import json
 import math
+from pathlib import Path
 import time
 
 import mlx.core as mx
@@ -41,6 +44,7 @@ def _pit_runners_pure(
     seed: int = 9000,
     max_total_steps: int = 400,
     mutual_draw: bool = False,
+    anti_rep_penalty: float = 0.1,
 ) -> dict[str, float]:
     engines: list[_core.GameEngine] = []
     a_is_p0: list[bool] = []
@@ -55,6 +59,7 @@ def _pit_runners_pure(
         a_is_p0.extend([True, False])
 
     active = list(range(len(engines)))
+    recent_moves: list[list[deque[int]]] = [[deque(maxlen=2), deque(maxlen=2)] for _ in range(len(engines))]
     rng = np.random.default_rng(seed + 77)
     ply = 0
 
@@ -90,12 +95,33 @@ def _pit_runners_pure(
         for gi, (acts, probs, _) in zip(grp, pols):
             if not acts:
                 continue
+            turn_slot = engines[gi].current_turn
+            p_arr = np.asarray(probs, dtype=np.float32).copy()
+
+            # Match eval_arena.py: dampen sterile 2-ply A<->B oscillations on board moves only.
+            if anti_rep_penalty < 1.0 and not engines[gi].has_pending_draw and len(acts) > 1:
+                hist = recent_moves[gi][turn_slot]
+                if hist:
+                    penalized: set[int] = set()
+                    for prev_act in hist:
+                        if 0 <= prev_act < ACTION_SPACE:
+                            pf, pt = divmod(prev_act, NODE_COUNT)
+                            if pf != pt:
+                                penalized.add(pt * NODE_COUNT + pf)
+                    if penalized:
+                        for ai, a_id in enumerate(acts):
+                            if a_id in penalized:
+                                p_arr[ai] *= anti_rep_penalty
+
             if ply < 12 and not engines[gi].has_pending_draw:
-                p = np.power(np.maximum(np.asarray(probs, dtype=np.float32), 1e-8), 1.0 / 0.35)
-                p /= p.sum()
+                p = np.power(np.maximum(p_arr, 1e-8), 1.0 / 0.35)
+                p /= max(1e-8, float(p.sum()))
                 act = acts[int(rng.choice(len(acts), p=p))]
             else:
-                act = acts[int(np.argmax(probs))]
+                act = acts[int(np.argmax(p_arr))]
+
+            if 0 <= act < ACTION_SPACE:
+                recent_moves[gi][turn_slot].append(act)
             engines[gi].apply_action(act)
 
     while active:
@@ -144,60 +170,90 @@ def _pit_runners_pure(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Benchmark v4 Looped-Transformer depth ladder & v3 comparison")
+    p = argparse.ArgumentParser(description="Benchmark v4 Looped-Transformer depth ladder & head-to-head comparison")
     p.add_argument("--v4", required=True, help="Path to v4 looped_transformer .pt checkpoint")
-    p.add_argument("--vs-v3", default="", help="Optional v3 .pt checkpoint to benchmark against")
+    p.add_argument("--vs-v3", "--vs", dest="vs_ckpt", default="", help="Optional opponent .pt checkpoint (v3 or v4)")
     p.add_argument("--loops", default="1,2,3,4,6", help="Loop counts K to evaluate")
+    p.add_argument("--loops-b", type=int, default=None, help="Override opponent loop count K (defaults to cfg.default_loops)")
     p.add_argument("--ref-loop", type=int, default=3, help="Anchor loop count for ladder comparison")
     p.add_argument("--pairs", type=int, default=150, help="Paired deals per matchup (2x games)")
     p.add_argument("--mutual-draw", action="store_true", help="Enable native mutual-draw actions during eval")
+    p.add_argument("--no-anti-rep", action="store_true", help="Disable 0.1x back-and-forth oscillation dampening")
+    p.add_argument("--skip-ladder", action="store_true", help="Skip K-vs-ref-loop ladder (faster head-to-head mode)")
+    p.add_argument("--json-out", default="", help="Optional path to write JSON evaluation summary")
     p.add_argument("--seed", type=int, default=9000)
     args = p.parse_args()
 
+    anti_rep = 1.0 if args.no_anti_rep else 0.1
     v4_model, v4_cfg, v4_it = load_pt_into_mlx(args.v4)
     v4_runner = MlxInferenceRunner(v4_cfg, use_fp16=True)
     v4_runner.sync_from(v4_model)
     loops = [int(x.strip()) for x in args.loops.split(",") if x.strip()]
 
+    summary: dict[str, object] = {
+        "v4": args.v4,
+        "v4_iter": int(v4_it),
+        "mutual_draw": bool(args.mutual_draw),
+        "anti_rep_penalty": anti_rep,
+        "pairs": int(args.pairs),
+        "ladder": {},
+        "vs": {},
+        "vs_ckpt": args.vs_ckpt,
+    }
+
     print(
         f"[v4 Eval] Loaded {args.v4} (iter={v4_it}, arch={v4_cfg.arch}, "
-        f"{v4_cfg.num_prelude}+{v4_cfg.num_loop_blocks}xK+{v4_cfg.num_postlude}, mutual_draw={args.mutual_draw}) "
+        f"{v4_cfg.num_prelude}+{v4_cfg.num_loop_blocks}xK+{v4_cfg.num_postlude}, "
+        f"mutual_draw={args.mutual_draw}, anti_rep={anti_rep}) "
         f"| {args.pairs * 2} paired games/match"
     )
 
-    print(f"\n--- Loop-Depth Difficulty Ladder (vs K={args.ref_loop}) ---")
-    for k in loops:
-        if k == args.ref_loop:
-            continue
-        t0 = time.perf_counter()
-        res = _pit_runners_pure(
-            v4_runner, v4_cfg, k, v4_runner, v4_cfg, args.ref_loop,
-            pairs=args.pairs, seed=args.seed + k * 100, mutual_draw=args.mutual_draw,
-        )
-        dt = time.perf_counter() - t0
-        print(
-            f"  K={k} vs K={args.ref_loop}: W={res['w']} L={res['l']} D={res['d']} "
-            f"[rep={res['rep']}, nc={res['no_cap']}, mut={res['mutual']}] | "
-            f"Score={res['score']*100:.1f}% | ELO={res['elo']:+.1f} ({dt:.1f}s)"
-        )
+    if not args.skip_ladder:
+        print(f"\n--- Loop-Depth Difficulty Ladder (vs K={args.ref_loop}) ---")
+        for k in loops:
+            if k == args.ref_loop:
+                continue
+            t0 = time.perf_counter()
+            res = _pit_runners_pure(
+                v4_runner, v4_cfg, k, v4_runner, v4_cfg, args.ref_loop,
+                pairs=args.pairs, seed=args.seed + k * 100,
+                mutual_draw=args.mutual_draw, anti_rep_penalty=anti_rep,
+            )
+            dt = time.perf_counter() - t0
+            summary["ladder"][str(k)] = res  # type: ignore[index]
+            print(
+                f"  K={k} vs K={args.ref_loop}: W={res['w']} L={res['l']} D={res['d']} "
+                f"[rep={res['rep']}, nc={res['no_cap']}, mut={res['mutual']}] | "
+                f"Score={res['score']*100:.1f}% | ELO={res['elo']:+.1f} ({dt:.1f}s)"
+            )
 
-    if args.vs_v3:
-        v3_model, v3_cfg, v3_it = load_pt_into_mlx(args.vs_v3)
-        v3_runner = MlxInferenceRunner(v3_cfg, use_fp16=True)
-        v3_runner.sync_from(v3_model)
-        print(f"\n--- v4 vs v3 ({args.vs_v3}, iter={v3_it}) ---")
+    if args.vs_ckpt:
+        opp_model, opp_cfg, opp_it = load_pt_into_mlx(args.vs_ckpt)
+        opp_runner = MlxInferenceRunner(opp_cfg, use_fp16=True)
+        opp_runner.sync_from(opp_model)
+        eff_b = args.loops_b if args.loops_b is not None else (opp_cfg.default_loops if opp_cfg.arch == "looped_transformer" else None)
+        both_mutual = bool(args.mutual_draw) and bool(getattr(opp_cfg, "enable_mutual_draw", False))
+        tag_b = f"K={eff_b}" if eff_b is not None else "v3"
+        print(f"\n--- v4 vs {args.vs_ckpt} (iter={opp_it}, {tag_b}, mutual_draw={both_mutual}) ---")
         for k in loops:
             t0 = time.perf_counter()
             res = _pit_runners_pure(
-                v4_runner, v4_cfg, k, v3_runner, v3_cfg, None,
-                pairs=args.pairs, seed=args.seed + 5000 + k * 100, mutual_draw=False,
+                v4_runner, v4_cfg, k, opp_runner, opp_cfg, eff_b,
+                pairs=args.pairs, seed=args.seed + 5000 + k * 100,
+                mutual_draw=both_mutual, anti_rep_penalty=anti_rep,
             )
             dt = time.perf_counter() - t0
+            summary["vs"][str(k)] = res  # type: ignore[index]
             print(
-                f"  v4(K={k}) vs v3: W={res['w']} L={res['l']} D={res['d']} "
-                f"[rep={res['rep']}, nc={res['no_cap']}] | "
+                f"  v4(K={k}) vs {tag_b}: W={res['w']} L={res['l']} D={res['d']} "
+                f"[rep={res['rep']}, nc={res['no_cap']}, mut={res['mutual']}] | "
                 f"Score={res['score']*100:.1f}% | ELO={res['elo']:+.1f} ({dt:.1f}s)"
             )
+
+    if args.json_out:
+        out_path = Path(args.json_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":
