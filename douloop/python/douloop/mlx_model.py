@@ -11,6 +11,40 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from douloop.model import DouLoopConfig
+from nano_ml.mlx_fused_kernels import fused_adaln_rms_norm, fused_msl_enabled
+from nano_ml.mlx_masked_attn import fused_qknorm_masked_attn
+
+
+def _adaln_norm(x: mx.array, norm_w: mx.array, g: mx.array, b: mx.array, use_fused: bool) -> mx.array:
+    if use_fused:
+        return fused_adaln_rms_norm(x, norm_w, g, b, eps=1e-6)
+    return mx.fast.rms_norm(x, norm_w, 1e-6) * (1.0 + 0.25 * mx.tanh(g[:, None, :])) + 0.25 * b[:, None, :]
+
+
+def _qknorm_attn(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    q_norm_w: mx.array,
+    k_norm_w: mx.array,
+    num_heads: int,
+    head_dim: int,
+    scale: float,
+    kv_valid: mx.array | None,
+    attn_bias: mx.array | None,
+    use_fused: bool,
+) -> mx.array:
+    if use_fused and kv_valid is not None:
+        return fused_qknorm_masked_attn(q, k, v, q_norm_w, k_norm_w, kv_valid, scale, eps=1e-6)
+    bsz, sq, dm = q.shape
+    sk = k.shape[1]
+    qr = mx.fast.rms_norm(q.reshape(bsz, sq, num_heads, head_dim), q_norm_w, 1e-6).transpose(0, 2, 1, 3)
+    kr = mx.fast.rms_norm(k.reshape(bsz, sk, num_heads, head_dim), k_norm_w, 1e-6).transpose(0, 2, 1, 3)
+    vr = v.reshape(bsz, sk, num_heads, head_dim).transpose(0, 2, 1, 3)
+    if attn_bias is None and kv_valid is not None:
+        attn_bias = mx.where(kv_valid[:, None, None, :], mx.array(0.0, dtype=q.dtype), mx.array(-1e4, dtype=q.dtype))
+    y = mx.fast.scaled_dot_product_attention(qr, kr, vr, scale=scale, mask=attn_bias)
+    return y.transpose(0, 2, 1, 3).reshape(bsz, sq, dm)
 
 
 def symlog_mx(x: mx.array) -> mx.array:
@@ -29,11 +63,12 @@ class MlxSwiGLU(nn.Module):
 
 
 class MlxAdaLNBlock(nn.Module):
-    def __init__(self, d_model: int, num_heads: int, ffn_hidden: int) -> None:
+    def __init__(self, d_model: int, num_heads: int, ffn_hidden: int, use_fused_msl: bool | None = None) -> None:
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = d_model // num_heads
         self.scale = 1.0 / math.sqrt(self.head_dim)
+        self.use_fused_msl = use_fused_msl
         self.norm1_w = mx.ones((d_model,))
         self.norm2_w = mx.ones((d_model,))
         self.q_norm_w = mx.ones((self.head_dim,))
@@ -45,30 +80,35 @@ class MlxAdaLNBlock(nn.Module):
         self.ada.weight = mx.zeros_like(self.ada.weight)
         self.ada.bias = mx.zeros_like(self.ada.bias)
 
-    def __call__(self, x: mx.array, cond: mx.array, attn_bias: mx.array | None = None) -> mx.array:
-        b, t, d = x.shape
+    def __call__(
+        self,
+        x: mx.array,
+        cond: mx.array,
+        attn_bias: mx.array | None = None,
+        ctx_valid: mx.array | None = None,
+    ) -> mx.array:
+        use_fused = fused_msl_enabled(self.use_fused_msl)
         g1, b1, g2, b2 = mx.split(self.ada(cond), 4, axis=-1)
 
-        h = mx.fast.rms_norm(x, self.norm1_w, 1e-6) * (1.0 + 0.25 * mx.tanh(g1[:, None, :])) + 0.25 * b1[:, None, :]
+        h = _adaln_norm(x, self.norm1_w, g1, b1, use_fused)
         q, k, v = mx.split(self.qkv(h), 3, axis=-1)
-        q = mx.fast.rms_norm(q.reshape(b, t, self.num_heads, self.head_dim), self.q_norm_w, 1e-6).transpose(0, 2, 1, 3)
-        k = mx.fast.rms_norm(k.reshape(b, t, self.num_heads, self.head_dim), self.k_norm_w, 1e-6).transpose(0, 2, 1, 3)
-        v = v.reshape(b, t, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
-
-        y = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=attn_bias)
-        y = y.transpose(0, 2, 1, 3).reshape(b, t, d)
+        y = _qknorm_attn(
+            q, k, v, self.q_norm_w, self.k_norm_w,
+            self.num_heads, self.head_dim, self.scale, ctx_valid, attn_bias, use_fused,
+        )
         x = x + self.proj(y)
 
-        h2 = mx.fast.rms_norm(x, self.norm2_w, 1e-6) * (1.0 + 0.25 * mx.tanh(g2[:, None, :])) + 0.25 * b2[:, None, :]
+        h2 = _adaln_norm(x, self.norm2_w, g2, b2, use_fused)
         return x + self.ffn(h2)
 
 
 class MlxCrossActionBlock(nn.Module):
-    def __init__(self, d_model: int, num_heads: int, ffn_hidden: int) -> None:
+    def __init__(self, d_model: int, num_heads: int, ffn_hidden: int, use_fused_msl: bool | None = None) -> None:
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = d_model // num_heads
         self.scale = 1.0 / math.sqrt(self.head_dim)
+        self.use_fused_msl = use_fused_msl
         self.nq_w = mx.ones((d_model,))
         self.nkv_w = mx.ones((d_model,))
         self.nsa_w = mx.ones((d_model,))
@@ -94,36 +134,39 @@ class MlxCrossActionBlock(nn.Module):
         cond: mx.array,
         ctx_bias: mx.array | None = None,
         a_bias: mx.array | None = None,
+        ctx_valid: mx.array | None = None,
+        a_valid: mx.array | None = None,
     ) -> mx.array:
-        bsz, m, d = a.shape
-        t = ctx.shape[1]
+        use_fused = fused_msl_enabled(self.use_fused_msl)
         g1, b1, gs, bs, g2, b2 = mx.split(self.ada(cond), 6, axis=-1)
 
-        aq = mx.fast.rms_norm(a, self.nq_w, 1e-6) * (1.0 + 0.25 * mx.tanh(g1[:, None, :])) + 0.25 * b1[:, None, :]
+        aq = _adaln_norm(a, self.nq_w, g1, b1, use_fused)
         cv = mx.fast.rms_norm(ctx, self.nkv_w, 1e-6)
-        q = mx.fast.rms_norm(self.q_proj(aq).reshape(bsz, m, self.num_heads, self.head_dim), self.q_norm_w, 1e-6).transpose(0, 2, 1, 3)
+        q = self.q_proj(aq)
         k, v = mx.split(self.kv_proj(cv), 2, axis=-1)
-        k = mx.fast.rms_norm(k.reshape(bsz, t, self.num_heads, self.head_dim), self.k_norm_w, 1e-6).transpose(0, 2, 1, 3)
-        v = v.reshape(bsz, t, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
-        y = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=ctx_bias)
-        a = a + self.out_proj(y.transpose(0, 2, 1, 3).reshape(bsz, m, d))
+        y = _qknorm_attn(
+            q, k, v, self.q_norm_w, self.k_norm_w,
+            self.num_heads, self.head_dim, self.scale, ctx_valid, ctx_bias, use_fused,
+        )
+        a = a + self.out_proj(y)
 
-        ah = mx.fast.rms_norm(a, self.nsa_w, 1e-6) * (1.0 + 0.25 * mx.tanh(gs[:, None, :])) + 0.25 * bs[:, None, :]
+        ah = _adaln_norm(a, self.nsa_w, gs, bs, use_fused)
         sq, sk, sv = mx.split(self.sa_qkv(ah), 3, axis=-1)
-        sq = mx.fast.rms_norm(sq.reshape(bsz, m, self.num_heads, self.head_dim), self.sa_q_norm_w, 1e-6).transpose(0, 2, 1, 3)
-        sk = mx.fast.rms_norm(sk.reshape(bsz, m, self.num_heads, self.head_dim), self.sa_k_norm_w, 1e-6).transpose(0, 2, 1, 3)
-        sv = sv.reshape(bsz, m, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
-        sy = mx.fast.scaled_dot_product_attention(sq, sk, sv, scale=self.scale, mask=a_bias)
-        a = a + self.sa_out(sy.transpose(0, 2, 1, 3).reshape(bsz, m, d))
+        sy = _qknorm_attn(
+            sq, sk, sv, self.sa_q_norm_w, self.sa_k_norm_w,
+            self.num_heads, self.head_dim, self.scale, a_valid, a_bias, use_fused,
+        )
+        a = a + self.sa_out(sy)
 
-        h2 = mx.fast.rms_norm(a, self.nff_w, 1e-6) * (1.0 + 0.25 * mx.tanh(g2[:, None, :])) + 0.25 * b2[:, None, :]
+        h2 = _adaln_norm(a, self.nff_w, g2, b2, use_fused)
         return a + self.ffn(h2)
 
 
 class MlxDouLoopNet(nn.Module):
-    def __init__(self, cfg: DouLoopConfig) -> None:
+    def __init__(self, cfg: DouLoopConfig, use_fused_msl: bool | None = None) -> None:
         super().__init__()
         self.cfg = cfg
+        self.use_fused_msl = use_fused_msl
         d = cfg.d_model
         ffn_h = max(32, int(round(d * cfg.ffn_mult / 16) * 16))
         self.rule_enc0 = nn.Linear(cfg.rule_dim, d)
@@ -136,10 +179,10 @@ class MlxDouLoopNet(nn.Module):
         self.act_enc1 = nn.Linear(d, d)
         self.loop_step_emb = mx.random.normal((cfg.max_loops, d)) * 0.02
 
-        self.pre_blocks = [MlxAdaLNBlock(d, cfg.num_heads, ffn_h) for _ in range(cfg.num_prelude)]
-        self.loop_blocks = [MlxAdaLNBlock(d, cfg.num_heads, ffn_h) for _ in range(cfg.num_loop_blocks)]
-        self.post_blocks = [MlxAdaLNBlock(d, cfg.num_heads, ffn_h) for _ in range(cfg.num_postlude)]
-        self.cross_blocks = [MlxCrossActionBlock(d, cfg.num_heads, ffn_h) for _ in range(cfg.num_cross_layers)]
+        self.pre_blocks = [MlxAdaLNBlock(d, cfg.num_heads, ffn_h, use_fused_msl=use_fused_msl) for _ in range(cfg.num_prelude)]
+        self.loop_blocks = [MlxAdaLNBlock(d, cfg.num_heads, ffn_h, use_fused_msl=use_fused_msl) for _ in range(cfg.num_loop_blocks)]
+        self.post_blocks = [MlxAdaLNBlock(d, cfg.num_heads, ffn_h, use_fused_msl=use_fused_msl) for _ in range(cfg.num_postlude)]
+        self.cross_blocks = [MlxCrossActionBlock(d, cfg.num_heads, ffn_h, use_fused_msl=use_fused_msl) for _ in range(cfg.num_cross_layers)]
 
         self.out_norm_w = mx.ones((d,))
         self.act_norm_w = mx.ones((d,))
@@ -165,11 +208,12 @@ class MlxDouLoopNet(nn.Module):
 
         s_ok = mx.ones((bsz, 1), dtype=mx.bool_)
         ctx_valid = mx.concatenate([s_ok, h_valid], axis=1)
-        ctx_bias = mx.where(ctx_valid[:, None, None, :], mx.array(0.0, dtype=x.dtype), mx.array(-1e4, dtype=x.dtype))
-        a_bias = mx.where(a_valid[:, None, None, :], mx.array(0.0, dtype=x.dtype), mx.array(-1e4, dtype=x.dtype))
+        use_fused = fused_msl_enabled(self.use_fused_msl)
+        ctx_bias = None if use_fused else mx.where(ctx_valid[:, None, None, :], mx.array(0.0, dtype=x.dtype), mx.array(-1e4, dtype=x.dtype))
+        a_bias = None if use_fused else mx.where(a_valid[:, None, None, :], mx.array(0.0, dtype=x.dtype), mx.array(-1e4, dtype=x.dtype))
 
         for blk in self.pre_blocks:
-            x = blk(x, cond, ctx_bias)
+            x = blk(x, cond, ctx_bias, ctx_valid)
 
         x0 = x
         loops = self.cfg.default_loops if num_loops is None else int(num_loops)
@@ -177,17 +221,17 @@ class MlxDouLoopNet(nn.Module):
             step = self.loop_step_emb[min(k, self.cfg.max_loops - 1)][None, None, :].astype(x.dtype)
             x = x + self.cfg.loop_inject_scale * x0 + step
             for blk in self.loop_blocks:
-                x = blk(x, cond, ctx_bias)
+                x = blk(x, cond, ctx_bias, ctx_valid)
 
         for blk in self.post_blocks:
-            x = blk(x, cond, ctx_bias)
+            x = blk(x, cond, ctx_bias, ctx_valid)
 
         ctx = mx.fast.rms_norm(x, self.out_norm_w, 1e-6)
         state_out = ctx[:, 0, :]
 
         a_tok = self.act_enc1(nn.silu(self.act_enc0(a_vec)))
         for cblk in self.cross_blocks:
-            a_tok = cblk(a_tok, ctx, cond, ctx_bias, a_bias)
+            a_tok = cblk(a_tok, ctx, cond, ctx_bias, a_bias, ctx_valid, a_valid)
 
         a_out = mx.fast.rms_norm(a_tok, self.act_norm_w, 1e-6)
         logits = self.score_head(a_out).squeeze(-1)

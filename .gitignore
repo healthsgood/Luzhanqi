@@ -37,3 +37,6 @@ douloop/**/__pycache__/
 douloop/**/*.so
 douloop/**/*.pyd
 douloop/*.egg-info/
+nano_ml/.pytest_cache/
+nano_ml/**/__pycache__/
+nano_ml/*.egg-info/

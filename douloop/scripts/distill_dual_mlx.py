@@ -6,6 +6,7 @@ import argparse
 import math
 from pathlib import Path
 import time
+from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -18,6 +19,22 @@ from douloop import _core
 from douloop.mlx_model import MlxDouLoopNet, symlog_mx
 from douloop.model import DouLoopConfig
 from douloop.teachers import DualTeacherBundle
+from nano_ml.bucketing import BucketSpec, build_bucket_index_lists, iter_bucket_batches
+
+
+def _resolve_heads(d_model: int, heads_arg: int) -> int:
+    if heads_arg > 0:
+        return heads_arg
+    # Default to 4 heads (1000g eval showed d=32 H=4 beat H=2 by +1.75% / +0.110 ADP; d=64 H=4 also gives hd=16).
+    return 4 if d_model % 4 == 0 else max(1, d_model // 8)
+
+
+def _parse_buckets(raw: str) -> BucketSpec:
+    caps = []
+    for part in raw.split(","):
+        h_s, m_s = part.strip().lower().split("x")
+        caps.append((int(h_s), int(m_s)))
+    return BucketSpec(tuple(caps))
 
 
 def _param_count(model: MlxDouLoopNet) -> int:
@@ -112,9 +129,15 @@ def _train_one(
         num_heads=num_heads,
         default_loops=loops,
     )
-    model = MlxDouLoopNet(cfg)
+    model = MlxDouLoopNet(cfg, use_fused_msl=args.fused_msl)
     n_params = _param_count(model)
-    print(f"\n=== [{tag} MLX] d={d_model} H={num_heads} K={loops} | Params={n_params:,} (INT8≈{n_params/1024:.0f} KB) ===", flush=True)
+    mode_str = f"bucketed={args.buckets}" if args.bucketed else f"fixed={args.max_hist}x{data['a'].shape[1]}"
+    print(
+        f"\n=== [{tag} MLX] d={d_model} H={num_heads} (hd={d_model//num_heads}) K={loops} "
+        f"| {mode_str} B={args.batch_size} fused={args.fused_msl} "
+        f"| Params={n_params:,} (INT8≈{n_params/1024:.0f} KB) ===",
+        flush=True,
+    )
 
     n = data["s"].shape[0]
     rng = np.random.default_rng(args.seed + d_model)
@@ -134,8 +157,20 @@ def _train_one(
     wp_all = mx.array(data["wp"])
     ev_all = symlog_mx(mx.array(data["ev"]))
 
+    spec = _parse_buckets(args.buckets) if args.bucketed else None
+    bucket_lists = None
+    if spec is not None:
+        h_lens = data["hv"][tr_idx].sum(axis=1)
+        m_lens = data["av"][tr_idx].sum(axis=1)
+        rel_lists = build_bucket_index_lists(np.stack([h_lens, m_lens], axis=1), spec)
+        bucket_lists = [tr_idx[rl] for rl in rel_lists]
+        dist_str = ", ".join(f"{c[0]}x{c[1]}:{len(bl):,}" for c, bl in zip(spec.caps, bucket_lists))
+        print(f"  [Buckets] {dist_str}", flush=True)
+        total_steps = args.epochs * sum(len(bl) // args.batch_size for bl in bucket_lists)
+    else:
+        total_steps = args.epochs * (n_tr // args.batch_size)
+
     lr0 = args.lr * (64.0 / d_model) ** 0.25
-    total_steps = args.epochs * math.ceil(n_tr / args.batch_size)
     lr_sched = optim.cosine_decay(lr0, max(1, total_steps), end=lr0 * 0.05)
     opt = optim.AdamW(learning_rate=lr_sched, weight_decay=1e-4)
 
@@ -157,33 +192,63 @@ def _train_one(
     from functools import partial
 
     state = [model.state, opt.state]
+    compiled_steps: dict[tuple[int, int], Any] = {}
 
-    @partial(mx.compile, inputs=state, outputs=state)
-    def train_step(bi):
-        (loss, aux), grads = nn.value_and_grad(model, loss_fn)(
-            model, s_all[bi], h_all[bi], hv_all[bi], a_all[bi], av_all[bi],
-            r_all[bi], p_all[bi], wp_all[bi], ev_all[bi],
-        )
-        grads, _ = optim.clip_grad_norm(grads, 1.0)
-        opt.update(model, grads)
-        return aux[0], aux[1], aux[2]
+    def _get_step_fn(h_cap: int, m_cap: int):
+        fn = compiled_steps.get((h_cap, m_cap))
+        if fn is not None:
+            return fn
 
+        @partial(mx.compile, inputs=state, outputs=state)
+        def _step(bi):
+            # History tokens are right-aligned (most recent tokens sit at the tail).
+            h_sl = h_all[bi, -h_cap:, :]
+            hv_sl = hv_all[bi, -h_cap:]
+            a_sl = a_all[bi, :m_cap, :]
+            av_sl = av_all[bi, :m_cap]
+            p_sl = p_all[bi, :m_cap]
+            (loss, aux), grads = nn.value_and_grad(model, loss_fn)(
+                model, s_all[bi], h_sl, hv_sl, a_sl, av_sl,
+                r_all[bi], p_sl, wp_all[bi], ev_all[bi],
+            )
+            grads, _ = optim.clip_grad_norm(grads, 1.0)
+            opt.update(model, grads)
+            return aux[0], aux[1], aux[2]
+
+        compiled_steps[(h_cap, m_cap)] = _step
+        return _step
+
+    full_cap = (args.max_hist, int(data["a"].shape[1]))
     t_start = time.time()
     for ep in range(1, args.epochs + 1):
-        rng.shuffle(tr_idx)
+        t_ep = time.time()
         pol_s = wp_s = ev_s = 0.0
         steps = 0
-        for st in range(0, n_tr, args.batch_size):
-            bi_np = tr_idx[st : st + args.batch_size]
-            if len(bi_np) < args.batch_size:
-                continue
-            bi = mx.array(bi_np)
-            pl, wl, el = train_step(bi)
-            mx.eval(state, pl, wl, el)
-            pol_s += float(pl.item())
-            wp_s += float(wl.item())
-            ev_s += float(el.item())
-            steps += 1
+        if spec is not None and bucket_lists is not None:
+            batch_iter = iter_bucket_batches(bucket_lists, spec, args.batch_size, rng, drop_last=True)
+            for _bi_id, (h_cap, m_cap), bi_np in batch_iter:
+                bi = mx.array(bi_np)
+                pl, wl, el = _get_step_fn(h_cap, m_cap)(bi)
+                mx.eval(state, pl, wl, el)
+                pol_s += float(pl.item())
+                wp_s += float(wl.item())
+                ev_s += float(el.item())
+                steps += 1
+        else:
+            rng.shuffle(tr_idx)
+            step_fn = _get_step_fn(*full_cap)
+            for st in range(0, n_tr, args.batch_size):
+                bi_np = tr_idx[st : st + args.batch_size]
+                if len(bi_np) < args.batch_size:
+                    continue
+                bi = mx.array(bi_np)
+                pl, wl, el = step_fn(bi)
+                mx.eval(state, pl, wl, el)
+                pol_s += float(pl.item())
+                wp_s += float(wl.item())
+                ev_s += float(el.item())
+                steps += 1
+        ep_s = time.time() - t_ep
 
         if ep in (1, 2, args.epochs // 2, args.epochs):
             vp = vt = 0.0
@@ -201,10 +266,13 @@ def _train_one(
                 vs += 1
             print(
                 f"  [Ep {ep:02d}/{args.epochs}] tr_pol={pol_s/steps:.4f} val_pol={vp/vs:.4f} "
-                f"val_top1={100*vt/vs:.1f}% wp={wp_s/steps:.4f} ev={ev_s/steps:.4f} ({time.time()-t_start:.1f}s)",
+                f"val_top1={100*vt/vs:.1f}% wp={wp_s/steps:.4f} ev={ev_s/steps:.4f} "
+                f"ep={ep_s:.1f}s (total={time.time()-t_start:.1f}s)",
                 flush=True,
             )
 
+    if args.eval_deals <= 0:
+        return
     # Save weights as npz
     out_npz = out_dir / f"{tag}_mlx.npz"
     model.save_weights(str(out_npz))
@@ -226,8 +294,14 @@ def main() -> None:
     p.add_argument("--out-dir", default="runs/m1_1_mlx_sweep")
     p.add_argument("--sizes", default="48,64,96")
     p.add_argument("--epochs", type=int, default=12)
-    p.add_argument("--batch-size", type=int, default=512)
+    p.add_argument("--batch-size", type=int, default=1024)
     p.add_argument("--max-hist", type=int, default=64)
+    p.add_argument("--heads", type=int, default=0, help="0 = auto (default 4 heads)")
+    p.add_argument("--buckets", default="24x16,32x32,48x48,64x96")
+    p.add_argument("--no-bucket", dest="bucketed", action="store_false")
+    p.set_defaults(bucketed=True)
+    p.add_argument("--no-fused-msl", dest="fused_msl", action="store_false")
+    p.set_defaults(fused_msl=True)
     p.add_argument("--lr", type=float, default=1.6e-3)
     p.add_argument("--eval-deals", type=int, default=120)
     p.add_argument("--seed", type=int, default=20261)
@@ -240,11 +314,12 @@ def main() -> None:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    teachers = DualTeacherBundle()
+    teachers = DualTeacherBundle() if args.eval_deals > 0 else None
 
     for ds in args.sizes.split(","):
         d = int(ds.strip())
-        _train_one(f"DL_d{d}_K3", d, 4, 3, data, teachers, args, out_dir)
+        nh = _resolve_heads(d, args.heads)
+        _train_one(f"DL_d{d}_K3", d, nh, 3, data, teachers, args, out_dir)
 
 
 if __name__ == "__main__":
