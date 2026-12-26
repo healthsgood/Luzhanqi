@@ -10,7 +10,10 @@ export class OnnxNeuralEvaluator {
   public modelName = '';
   public backend = '';
 
-  async loadFromBuffer(buffer: ArrayBuffer, modelName: string): Promise<{ backend: string; isFp16: boolean }> {
+  async loadFromBuffer(
+    buffer: ArrayBuffer,
+    modelName: string
+  ): Promise<{ backend: string; isFp16: boolean; quantLabel: string }> {
     await this.dispose();
 
     const model = new JunqiTransformer(buffer);
@@ -18,7 +21,7 @@ export class OnnxNeuralEvaluator {
     this.modelName = modelName;
     this.backend = 'JS';
 
-    return { backend: this.backend, isFp16: model.isFp16 };
+    return { backend: this.backend, isFp16: model.isFp16, quantLabel: model.quantLabel };
   }
 
   get isLoaded(): boolean {

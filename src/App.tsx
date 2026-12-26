@@ -1,52 +1,28 @@
 import { createSignal, onCleanup, onMount, Show } from 'solid-js';
-import { getAIBrainLevel } from './core/aiBrain';
 import {
   CaptureSpecialRule,
   DrawRule,
   EndReason,
   GamePhase,
   HeadquartersAttackRule,
-  PieceRank,
   PlayerSlot,
   Side
 } from './core/enums';
 import { createEmptyStats, GameRulesConfig } from './core/types';
 import { JunqiSceneController, RankCardInfo, SceneGameState } from './scene/junqiSceneController';
-import { loadAIBrain, loadSavedRules } from './scene/persistence';
+import { loadDifficultyTier, loadSavedRules } from './scene/persistence';
 import { resolveAutoWeatherPreset } from './scene/weatherPresets';
+import AiDrawOfferBanner from './ui/AiDrawOfferBanner';
+import DifficultySelector from './ui/DifficultySelector';
 import GameCanvas from './ui/GameCanvas';
-
-const RANK_DESCRIPTIONS: Record<PieceRank, string> = {
-  [PieceRank.Flag]: '不可移动；需先挖完对方 3 颗地雷，再由工兵（或最小子）扛走获胜。',
-  [PieceRank.Landmine]: '不可移动；除工兵/最小子外，其余棋子碰雷均阵亡；炸弹可炸雷。',
-  [PieceRank.Bomb]: '可移动；与任意非军旗棋子相遇同归于尽（不可炸军旗）。',
-  [PieceRank.Engineer]: '铁路上可任意转弯；唯一默认可挖地雷、扛军旗的兵种。',
-  [PieceRank.Platoon]: '可吃工兵；铁路上仅限直走。',
-  [PieceRank.Company]: '大于排长；铁路上仅限直走。',
-  [PieceRank.Battalion]: '大于连长；铁路上仅限直走。',
-  [PieceRank.Regiment]: '大于营长；铁路上仅限直走。',
-  [PieceRank.Brigade]: '大于团长；铁路上仅限直走。',
-  [PieceRank.Division]: '大于旅长；铁路上仅限直走。',
-  [PieceRank.Corps]: '大于师长；铁路上仅限直走。',
-  [PieceRank.Commander]: '最大军衔；大于军长及以下所有军官士兵。'
-};
-
-const END_REASON_LABELS: Record<EndReason, string> = {
-  [EndReason.None]: '',
-  [EndReason.FlagCaptured]: '军旗被扛走',
-  [EndReason.AllMovablePiecesEliminated]: '可移动棋子全部阵亡',
-  [EndReason.StalemateNoMoves]: '无棋可走（困毙）',
-  [EndReason.Resigned]: '认输',
-  [EndReason.DrawAgreed]: '双方求和',
-  [EndReason.DrawNoCapture70]: '连续 70 步未吃子判和',
-  [EndReason.DrawMaxTotalSteps1000]: '总步数达到 1000 步判和'
-};
+import { END_REASON_LABELS, RANK_DESCRIPTIONS } from './ui/labels';
 
 export default function App() {
-  const initialBrain = loadAIBrain();
+  const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
+  const isLiteMode = pathname === '/lite' || pathname === '/lite/' || pathname.startsWith('/lite/');
   const [game, setGame] = createSignal<SceneGameState>({
     activePreset: resolveAutoWeatherPreset(),
-    viewMode: 'menu',
+    viewMode: isLiteMode ? 'play' : 'menu',
     phase: GamePhase.Playing,
     endReason: EndReason.None,
     currentTurn: PlayerSlot.Player0,
@@ -54,8 +30,9 @@ export default function App() {
     player1Side: Side.None,
     isAiThinking: false,
     canUndo: false,
-    aiLevel: getAIBrainLevel(initialBrain),
-    aiGamesPlayed: initialBrain.gamesPlayed,
+    difficultyTier: loadDifficultyTier(),
+    pendingAiDrawOffer: false,
+    drawCooldownRemaining: 0,
     aiModelName: null,
     aiBackend: null,
     aiModelError: null,
@@ -67,6 +44,17 @@ export default function App() {
   const [rules, setRules] = createSignal<GameRulesConfig>(loadSavedRules());
   const [rankCard, setRankCard] = createSignal<RankCardInfo | null>(null);
   const [showRules, setShowRules] = createSignal(false);
+  const [toast, setToast] = createSignal<{ text: string; kind: 'info' | 'draw' } | null>(null);
+  let toastTimer: number | null = null;
+  const showToast = (msg: string, kind: 'info' | 'draw' = 'info') => {
+    if (!msg) return;
+    setToast({ text: msg, kind });
+    if (toastTimer !== null) window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => {
+      toastTimer = null;
+      setToast(null);
+    }, kind === 'draw' ? 2800 : 1800);
+  };
   const checkWideLayout = () =>
     typeof window !== 'undefined'
       ? window.innerWidth / Math.max(1, window.innerHeight) >= 0.95
@@ -87,6 +75,7 @@ export default function App() {
   });
 
   onCleanup(() => {
+    if (toastTimer !== null) window.clearTimeout(toastTimer);
     window.removeEventListener('resize', updateLayout);
   });
 
@@ -104,12 +93,14 @@ export default function App() {
       style="position:relative;width:100vw;height:100vh;overflow:hidden;background:#1e1712;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;"
     >
       <GameCanvas
+        liteMode={isLiteMode}
         onControllerReady={(ctrl) => {
           controller = ctrl;
           setRules(ctrl.getRules());
         }}
         onStateChange={setGame}
         onRankCard={setRankCard}
+        onToast={showToast}
       />
 
       {/* MENU VIEW: Clean title + Start/Continue + Rules directly over courtyard */}
@@ -203,9 +194,9 @@ export default function App() {
             type="button"
             class="junqi-btn"
             disabled={game().phase !== GamePhase.Playing}
-            onClick={() => controller?.agreeDraw()}
+            onClick={() => controller?.requestDraw()}
           >
-            求和
+            {game().drawCooldownRemaining > 0 ? `求和(${game().drawCooldownRemaining})` : '求和'}
           </button>
 
           <button
@@ -227,9 +218,45 @@ export default function App() {
             <span>红雷:{game().remainingRedMines}</span>
             <span>蓝雷:{game().remainingBlueMines}</span>
             <span>步:{game().stats.totalSteps}</span>
+            <Show when={isLiteMode}>
+              <a
+                href="/"
+                style="color:#ffe1a3;font-size:11px;text-decoration:none;border:1px solid rgba(255,225,163,0.35);padding:1px 6px;border-radius:6px;"
+              >
+                极简4b
+              </a>
+            </Show>
           </div>
         </div>
       </Show>
+
+      <Show when={toast()}>
+        {(notice) => (
+          <Show
+            when={notice().kind === 'draw'}
+            fallback={
+              <div
+                style="position:fixed;z-index:25;left:50%;bottom:max(18px,env(safe-area-inset-bottom));transform:translateX(-50%);padding:8px 16px;border-radius:999px;background:rgba(24,18,13,0.88);border:1px solid rgba(231,194,125,0.35);color:#fff4db;font-size:13px;font-weight:600;pointer-events:none;white-space:nowrap;box-shadow:0 8px 24px rgba(0,0,0,0.45);"
+              >
+                {notice().text}
+              </div>
+            }
+          >
+            <div
+              style="position:fixed;z-index:35;left:50%;top:46%;transform:translate(-50%,-50%);min-width:260px;max-width:88vw;padding:20px 32px;border-radius:18px;background:rgba(22,15,10,0.94);border:2.5px solid #f0b95b;color:#fff6e2;font-size:clamp(18px,4.5vw,24px);font-weight:900;letter-spacing:1px;text-align:center;line-height:1.4;pointer-events:none;box-shadow:0 20px 56px rgba(0,0,0,0.72),0 0 0 4px rgba(240,185,91,0.18);"
+            >
+              {notice().text}
+            </div>
+          </Show>
+        )}
+      </Show>
+
+      <AiDrawOfferBanner
+        visible={game().pendingAiDrawOffer && game().phase === GamePhase.Playing && game().viewMode === 'play'}
+        difficultyTier={game().difficultyTier}
+        onAccept={() => controller?.acceptAiDrawOffer()}
+        onDecline={() => controller?.declineAiDrawOffer()}
+      />
 
       {/* Long-Press Large Elder-Friendly Rank Card */}
       <Show when={rankCard()}>
@@ -275,29 +302,34 @@ export default function App() {
             </p>
 
             <div style="display:flex;flex-direction:column;gap:12px;font-size:14px;">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
-                <span style="color:#f2dfbc;font-weight:700;">对手棋力</span>
-                <div style="display:flex;align-items:center;gap:10px;">
-                  <span style="color:#ffe1a3;font-weight:700;">
-                    Lv.{game().aiLevel} · 已对弈 {game().aiGamesPlayed} 局
-                  </span>
-                  <button
-                    type="button"
-                    class="junqi-btn junqi-btn-chip"
-                    onClick={() => controller?.resetAIBrain()}
-                  >
-                    重置
-                  </button>
-                </div>
-              </div>
+              <DifficultySelector
+                value={game().difficultyTier}
+                onChange={(tier) => controller?.setDifficultyTier(tier)}
+              />
 
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
-                <span style="color:#f2dfbc;font-weight:700;">神经网络</span>
-                <div style="display:flex;align-items:center;gap:8px;">
+              <div style="display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:10px;background:rgba(0,0,0,0.22);border:1px solid rgba(231,194,125,0.18);">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <span style="color:#f2dfbc;font-weight:700;">AI 模型</span>
+                  <Show
+                    when={game().aiModelName}
+                    fallback={
+                      <span style="color:#ffe1a3;font-size:12px;font-weight:700;">
+                        ● 加载中 / 未就绪
+                      </span>
+                    }
+                  >
+                    {(name) => (
+                      <span style="color:#a5d6a7;font-size:12px;font-weight:700;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title={name()}>
+                        ● {name()}（{game().aiBackend}）
+                      </span>
+                    )}
+                  </Show>
+                </div>
+                <div style="display:flex;justify-content:flex-end;align-items:center;gap:6px;flex-wrap:wrap;">
                   <input
                     ref={modelFileInput}
                     type="file"
-                    accept=".onnx"
+                    accept=".jzw,.onnx"
                     style="display:none;"
                     onChange={(e) => {
                       const file = e.currentTarget.files?.[0];
@@ -305,33 +337,20 @@ export default function App() {
                       e.currentTarget.value = '';
                     }}
                   />
-                  <Show
-                    when={game().aiModelName}
-                    fallback={
-                      <button
-                        type="button"
-                        class="junqi-btn junqi-btn-chip"
-                        onClick={() => modelFileInput?.click()}
-                      >
-                        加载 .onnx
-                      </button>
-                    }
+                  <button
+                    type="button"
+                    class="junqi-btn junqi-btn-chip"
+                    onClick={() => controller?.restoreDefaultModel()}
                   >
-                    {(name) => (
-                      <>
-                        <span style="color:#a5d6a7;font-size:12px;font-weight:700;max-width:155px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-                          {name()} ({game().aiBackend})
-                        </span>
-                        <button
-                          type="button"
-                          class="junqi-btn junqi-btn-chip"
-                          onClick={() => controller?.unloadOnnxModel()}
-                        >
-                          卸载
-                        </button>
-                      </>
-                    )}
-                  </Show>
+                    恢复默认
+                  </button>
+                  <button
+                    type="button"
+                    class="junqi-btn junqi-btn-chip"
+                    onClick={() => modelFileInput?.click()}
+                  >
+                    导入模型
+                  </button>
                 </div>
               </div>
               <Show when={game().aiModelError}>

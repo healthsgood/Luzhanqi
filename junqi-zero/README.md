@@ -92,10 +92,22 @@ python -m junqi_zero.eval_arena \
   --pairs 40
 ```
 
-### 4. 导出轻量 ONNX 模型给网页 PWA
+### 4. 导出紧凑 `JZW1` 模型（INT8 / INT4）或 ONNX 给网页 PWA
 ```bash
+# 推荐：零 protobuf 的 JZW1 二进制权重（~94 KB INT8 / ~17 KB INT4）
+python -m junqi_zero.export_jzw \
+  --ckpt runs/m3max_v1/latest.pt \
+  --out ../public/models/junqi_model_int8.jzw \
+  --mode int8
+
+# 遗留：标准 FP16 ONNX（供 ORT-WASM 对比测试）
 python -m junqi_zero.export_onnx \
   --ckpt runs/m3max_v1/latest.pt \
-  --out ../public/models/junqi_zero_fp16.onnx \
+  --out ../public/junqi_zero_fp16.onnx \
   --fp16
 ```
+
+## 进阶模块与实验文档
+- **完整实验报告**：[PAPER.md](./PAPER.md)（`v4 Looped-Transformer`、多师/五师蒸馏、拓扑分工消融、`JZW1` 量化与 5 档难度标定）
+- **Looped `v4` 训练与评测**：`python -m junqi_zero.mlx_pg_v4` / `python -m junqi_zero.eval_v4`（支持 `gf=32/35` 与无 `draw_head` 模型）
+- **蒸馏与消融脚本索引**：[scripts/README.md](./scripts/README.md)

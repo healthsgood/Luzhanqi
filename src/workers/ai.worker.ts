@@ -1,33 +1,36 @@
-import { AIBrainState } from '../core/aiBrain';
-import { JunqiAI } from '../core/junqiAI';
+import {
+  DEFAULT_DIFFICULTY_TIER,
+  DifficultyTierId,
+  getDifficultyTier
+} from '../core/aiDifficulty';
 import { JunqiGameEngine } from '../core/junqiEngine';
+import {
+  encodeNeuralObservation,
+  NEURAL_GLOBAL_FEATURES,
+  NEURAL_NODES,
+  NEURAL_SPATIAL_CHANNELS
+} from '../core/neuralEncoder';
 import { NeuralIsmcts } from '../core/neuralIsmcts';
 import { GameRulesConfig, MoveAction } from '../core/types';
 import { GameSnapshot } from '../core/undoStack';
 import { OnnxNeuralEvaluator } from './onnxEvaluator';
 
+const DEFAULT_MODEL_URLS = ['/models/junqi_s4_ultra_u6_1_4x2_1_int8.jzw'];
+
+interface EngineQuery {
+  requestId: number;
+  snapshot: GameSnapshot;
+  rules: GameRulesConfig;
+  difficulty?: DifficultyTierId;
+  recentMoves: string[];
+  lastFocusNode: number | null;
+}
+
 export type AIWorkerRequest =
-  | {
-      type: 'decide';
-      requestId: number;
-      snapshot: GameSnapshot;
-      rules: GameRulesConfig;
-      brain: AIBrainState;
-      recentMoves: string[];
-      lastFocusNode: number | null;
-    }
-  | {
-      type: 'init_default_model';
-      urls?: string[];
-    }
-  | {
-      type: 'load_model';
-      modelName: string;
-      buffer: ArrayBuffer;
-    }
-  | {
-      type: 'unload_model';
-    };
+  | ({ type: 'decide' } & EngineQuery)
+  | ({ type: 'evaluate' } & EngineQuery)
+  | { type: 'init_default_model'; urls?: string[] }
+  | { type: 'load_model'; modelName: string; buffer: ArrayBuffer };
 
 export type AIWorkerResponse =
   | {
@@ -35,7 +38,13 @@ export type AIWorkerResponse =
       requestId: number;
       action: MoveAction | null;
       predictedEval: number;
-      engineKind: 'onnx' | 'heuristic';
+      error?: string;
+    }
+  | {
+      type: 'eval';
+      requestId: number;
+      ok: boolean;
+      predictedEval: number;
     }
   | {
       type: 'model_status';
@@ -45,145 +54,128 @@ export type AIWorkerResponse =
       error: string | null;
     };
 
-const heuristicAI = new JunqiAI();
 const neuralMcts = new NeuralIsmcts();
 const onnxEvaluator = new OnnxNeuralEvaluator();
+
+function postModelStatus(
+  loaded: boolean,
+  modelName: string | null,
+  backend: string | null,
+  error: string | null
+): void {
+  const msg: AIWorkerResponse = { type: 'model_status', loaded, modelName, backend, error };
+  self.postMessage(msg);
+}
+
+function hydrateEngine(snapshot: GameSnapshot, rules: GameRulesConfig): JunqiGameEngine {
+  const engine = new JunqiGameEngine(rules);
+  engine.importSnapshot(snapshot);
+  return engine;
+}
 
 async function tryAutoLoadDefaultModel(urls: string[]): Promise<void> {
   for (const url of urls) {
     try {
-      const resp = await fetch(url);
-      if (!resp.ok) continue;
-      const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
-      if (contentType.includes('text/html') || contentType.includes('application/json')) {
-        continue;
-      }
-      const buf = await resp.arrayBuffer();
-      if (buf.byteLength < 16_384) continue;
-      const name = url.split('/').pop() || 'junqi_zero.onnx';
+      const res = await fetch(url, { cache: 'no-cache' });
+      if (!res.ok) continue;
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength < 1_024) continue;
+      const name = url.split('/').pop() || 'model.jzw';
       const info = await onnxEvaluator.loadFromBuffer(buf, name);
-      const msg: AIWorkerResponse = {
-        type: 'model_status',
-        loaded: true,
-        modelName: name,
-        backend: `${info.backend}${info.isFp16 ? ' FP16' : ' FP32'}`,
-        error: null
-      };
-      self.postMessage(msg);
+      postModelStatus(true, name, `${info.backend} ${info.quantLabel}`, null);
       return;
     } catch {
-      // Silently ignore missing optional default model and stay on built-in adaptive AI
+      // Try next candidate URL
     }
+  }
+  postModelStatus(false, null, null, '默认神经网络模型加载失败');
+}
+
+async function handleEvaluate(data: EngineQuery): Promise<void> {
+  if (!onnxEvaluator.isLoaded) {
+    self.postMessage({ type: 'eval', requestId: data.requestId, ok: false, predictedEval: 0 } satisfies AIWorkerResponse);
+    return;
+  }
+  try {
+    const engine = hydrateEngine(data.snapshot, data.rules);
+    const sp = new Float32Array(NEURAL_SPATIAL_CHANNELS * NEURAL_NODES);
+    const gl = new Float32Array(NEURAL_GLOBAL_FEATURES);
+    encodeNeuralObservation(engine, data.lastFocusNode, sp, gl, 0, 0);
+    const out = await onnxEvaluator.evaluate(1, sp, gl);
+    if (!Number.isFinite(out.values[0])) {
+      self.postMessage({ type: 'eval', requestId: data.requestId, ok: false, predictedEval: 0 } satisfies AIWorkerResponse);
+      return;
+    }
+    const v = Math.max(-1, Math.min(1, out.values[0]));
+    self.postMessage({ type: 'eval', requestId: data.requestId, ok: true, predictedEval: v } satisfies AIWorkerResponse);
+  } catch {
+    self.postMessage({ type: 'eval', requestId: data.requestId, ok: false, predictedEval: 0 } satisfies AIWorkerResponse);
+  }
+}
+
+async function handleDecide(data: EngineQuery): Promise<void> {
+  if (!onnxEvaluator.isLoaded) {
+    self.postMessage({
+      type: 'decision',
+      requestId: data.requestId,
+      action: null,
+      predictedEval: 0,
+      error: '模型尚未加载完成'
+    } satisfies AIWorkerResponse);
+    return;
+  }
+  const tier = getDifficultyTier(data.difficulty ?? DEFAULT_DIFFICULTY_TIER);
+  try {
+    const engine = hydrateEngine(data.snapshot, data.rules);
+    const effectiveTemp = engine.stats.totalSteps < 4 ? tier.openingTemp : tier.temperature;
+    const res = await neuralMcts.chooseActionWithEval(
+      engine,
+      (b, sp, gl) => onnxEvaluator.evaluate(b, sp, gl),
+      {
+        determinizations: 1,
+        simsPerDet: 0,
+        temperature: effectiveTemp,
+        blunderProb: tier.blunderProb,
+        lastToNode: data.lastFocusNode,
+        recentMoves: data.recentMoves
+      }
+    );
+    self.postMessage({
+      type: 'decision',
+      requestId: data.requestId,
+      action: res.action,
+      predictedEval: res.predictedEval
+    } satisfies AIWorkerResponse);
+  } catch (err) {
+    self.postMessage({
+      type: 'decision',
+      requestId: data.requestId,
+      action: null,
+      predictedEval: 0,
+      error: err instanceof Error ? err.message : '神经网络推理失败'
+    } satisfies AIWorkerResponse);
   }
 }
 
 self.onmessage = async (event: MessageEvent<AIWorkerRequest>) => {
   const data = event.data;
-
-  if (data.type === 'init_default_model') {
-    await tryAutoLoadDefaultModel(
-      data.urls ?? [
-        '/models/junqi_zero.onnx',
-        '/models/junqi_zero_fp16.onnx',
-        '/junqi_tf_fp16.onnx',
-        '/junqi_zero.onnx'
-      ]
-    );
-    return;
-  }
-
-  if (data.type === 'load_model') {
-    try {
-      const info = await onnxEvaluator.loadFromBuffer(data.buffer, data.modelName);
-      const msg: AIWorkerResponse = {
-        type: 'model_status',
-        loaded: true,
-        modelName: data.modelName,
-        backend: `${info.backend}${info.isFp16 ? ' FP16' : ' FP32'}`,
-        error: null
-      };
-      self.postMessage(msg);
-    } catch (err) {
-      const msg: AIWorkerResponse = {
-        type: 'model_status',
-        loaded: false,
-        modelName: null,
-        backend: null,
-        error: err instanceof Error ? err.message : 'ONNX 模型加载失败'
-      };
-      self.postMessage(msg);
-    }
-    return;
-  }
-
-  if (data.type === 'unload_model') {
-    await onnxEvaluator.dispose();
-    const msg: AIWorkerResponse = {
-      type: 'model_status',
-      loaded: false,
-      modelName: null,
-      backend: null,
-      error: null
-    };
-    self.postMessage(msg);
-    return;
-  }
-
-  // Decide move (uses ONNX + Zero-Cheating ISMCTS when loaded; otherwise built-in adaptive AI)
-  const { requestId, snapshot, rules, brain, recentMoves, lastFocusNode } = data;
-  try {
-    const engine = new JunqiGameEngine(rules);
-    engine.importSnapshot(snapshot);
-
-    if (onnxEvaluator.isLoaded) {
+  switch (data.type) {
+    case 'init_default_model':
+      await tryAutoLoadDefaultModel(data.urls ?? DEFAULT_MODEL_URLS);
+      return;
+    case 'load_model':
       try {
-        // Pure 0-search Transformer intuition (1 forward pass, ~10ms, zero MCTS!)
-        const res = await neuralMcts.chooseActionWithEval(
-          engine,
-          (b, sp, gl) => onnxEvaluator.evaluate(b, sp, gl),
-          {
-            determinizations: 1,
-            simsPerDet: 0,
-            temperature: engine.stats.totalSteps < 4 ? 0.25 : 0.0,
-            lastToNode: lastFocusNode,
-            recentMoves
-          }
-        );
-        const response: AIWorkerResponse = {
-          type: 'decision',
-          requestId,
-          action: res.action,
-          predictedEval: res.predictedEval,
-          engineKind: 'onnx'
-        };
-        self.postMessage(response);
-        return;
-      } catch {
-        // Fall through cleanly to built-in adaptive heuristic if runtime evaluation fails
+        const info = await onnxEvaluator.loadFromBuffer(data.buffer, data.modelName);
+        postModelStatus(true, data.modelName, `${info.backend} ${info.quantLabel}`, null);
+      } catch (err) {
+        postModelStatus(false, null, null, err instanceof Error ? err.message : '模型加载失败');
       }
-    }
-
-    const { action, predictedEval } = heuristicAI.chooseActionWithEval(engine, {
-      brain,
-      recentMoves,
-      lastFocusNode
-    });
-    const response: AIWorkerResponse = {
-      type: 'decision',
-      requestId,
-      action,
-      predictedEval,
-      engineKind: 'heuristic'
-    };
-    self.postMessage(response);
-  } catch {
-    const response: AIWorkerResponse = {
-      type: 'decision',
-      requestId,
-      action: null,
-      predictedEval: 0,
-      engineKind: 'heuristic'
-    };
-    self.postMessage(response);
+      return;
+    case 'evaluate':
+      await handleEvaluate(data);
+      return;
+    case 'decide':
+      await handleDecide(data);
+      return;
   }
 };

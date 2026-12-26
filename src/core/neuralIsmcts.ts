@@ -31,6 +31,8 @@ export interface NeuralIsmctsOptions {
   simsPerDet?: number;
   cPuct?: number;
   temperature?: number;
+  /** Optional random-move slip probability (0..1) in 0-search mode for approachable lower tiers */
+  blunderProb?: number;
   timeBudgetMs?: number;
   lastToNode?: number | null;
   /** Optional recent move strings ("from->to") to gently dampen sterile 2-ply A<->B reversals in 0-search argmax */
@@ -313,7 +315,10 @@ export class NeuralIsmcts {
       }
 
       let chosenIdx = bestIdx;
-      if (temperature > 0.05) {
+      const blunderProb = Math.max(0, Math.min(1, options.blunderProb ?? 0));
+      if (blunderProb > 0 && legal.length > 1 && rng() < blunderProb) {
+        chosenIdx = Math.min(legal.length - 1, Math.floor(rng() * legal.length));
+      } else if (temperature > 0.05) {
         const invT = 1 / temperature;
         const probs = new Float32Array(legal.length);
         let sum = 0;

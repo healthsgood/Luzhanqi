@@ -26,8 +26,19 @@ import {
 } from 'three';
 import { WebGPURenderer } from 'three/webgpu';
 import { JunqiAudioManager } from '../audio/junqiAudio';
-import { AIBrainState, evolveAIBrain, getAIBrainLevel } from '../core/aiBrain';
-import { JunqiAI } from '../core/junqiAI';
+import {
+  createDrawNegotiationState,
+  DifficultyTierId,
+  DrawNegotiationState,
+  evaluateAiDrawOffer,
+  evaluateHumanDrawRequest,
+  getDifficultyTier,
+  getDrawCooldownRemaining,
+  hasRecentMoveRepetition,
+  markAiDrawDeclined,
+  markAiDrawOffered,
+  markHumanDrawDeclined
+} from '../core/aiDifficulty';
 import { BoardGraph } from '../core/boardGraph';
 import {
   ActionType,
@@ -46,12 +57,11 @@ import { AIWorkerRequest, AIWorkerResponse } from '../workers/ai.worker';
 import { BOARD_LAYOUT, getNodeWorldPos, getPaperHeightAt } from './boardLayout';
 import { CameraViewMode, FixedCameraRig } from './cameraRig';
 import {
-  loadAIBrain,
+  loadDifficultyTier,
   loadLastMove,
   loadSavedMatch,
   loadSavedRules,
-  resetSavedAIBrain,
-  saveAIBrain,
+  saveDifficultyTier,
   saveLastMove,
   saveMatch,
   saveRules
@@ -86,8 +96,9 @@ export interface SceneGameState {
   player1Side: Side;
   isAiThinking: boolean;
   canUndo: boolean;
-  aiLevel: number;
-  aiGamesPlayed: number;
+  difficultyTier: DifficultyTierId;
+  pendingAiDrawOffer: boolean;
+  drawCooldownRemaining: number;
   aiModelName: string | null;
   aiBackend: string | null;
   aiModelError: string | null;
@@ -158,18 +169,12 @@ export class JunqiSceneController {
   private readonly scene = new Scene();
   private readonly fx: SpecialEffectsManager;
   private readonly cameraRig: FixedCameraRig;
-  private aiBrain: AIBrainState = loadAIBrain();
+  private readonly liteMode: boolean;
   private aiModelName: string | null = null;
   private aiBackend: string | null = null;
   private aiModelError: string | null = null;
   private readonly recentAiMoves: string[] = [];
   private lastFocusNode: number | null = null;
-  private matchPlayerFlips = 0;
-  private matchPlayerMoves = 0;
-  private matchPlayerCampMoves = 0;
-  private matchEvalSum = 0;
-  private matchEvalCount = 0;
-  private matchLearned = false;
   private shakeIntensity = 0;
   private shakeRemaining = 0;
   private readonly raycaster = new Raycaster();
@@ -177,10 +182,14 @@ export class JunqiSceneController {
 
   private renderer: WebGPURenderer | null = null;
   private aiWorker: Worker | null = null;
-  private readonly fallbackAI = new JunqiAI();
   private workerRequestSeq = 0;
   private pendingAiReqId: number | null = null;
+  private pendingDrawReqId: number | null = null;
   private aiTimer: number | null = null;
+  private difficultyTier: DifficultyTierId = loadDifficultyTier();
+  private drawState: DrawNegotiationState = createDrawNegotiationState();
+  private pendingAiDrawOffer = false;
+  private lastAiEval: number | null = null;
 
   private readonly pieceTextureCache = new PieceTextureCache();
   private readonly paperTextures = createPaperBoardTextures(this.graph);
@@ -247,7 +256,7 @@ export class JunqiSceneController {
 
   private onStateChange?: (state: SceneGameState) => void;
   private onRankCard?: (info: RankCardInfo | null) => void;
-  private onToast?: (text: string) => void;
+  private onToast?: (text: string, kind?: 'info' | 'draw') => void;
 
   private readonly boundResize = () => this.handleResize();
   private readonly boundPointerDown = (e: PointerEvent) => this.handlePointerDown(e);
@@ -257,12 +266,14 @@ export class JunqiSceneController {
   constructor(
     container: HTMLElement,
     callbacks?: {
+      liteMode?: boolean;
       onStateChange?: (state: SceneGameState) => void;
       onRankCard?: (info: RankCardInfo | null) => void;
-      onToast?: (text: string) => void;
+      onToast?: (text: string, kind?: 'info' | 'draw') => void;
     }
   ) {
     this.container = container;
+    this.liteMode = Boolean(callbacks?.liteMode);
     this.onStateChange = callbacks?.onStateChange;
     this.onRankCard = callbacks?.onRankCard;
     this.onToast = callbacks?.onToast;
@@ -270,14 +281,14 @@ export class JunqiSceneController {
     const w = container.clientWidth || window.innerWidth;
     const h = container.clientHeight || window.innerHeight;
     this.cameraRig = new FixedCameraRig(w, h);
+    if (this.liteMode) {
+      this.cameraRig.setViewMode('play', true);
+    }
 
-    this.scene.background = new Color(this.activePreset.fogColor);
+    this.scene.background = new Color(this.liteMode ? 0x1e1712 : this.activePreset.fogColor);
     this.scene.fog = null;
 
-    // 3D curved L-shaped courtyard cyclorama sweep
-    const sweepGeo = buildCurvedCourtyardSweep();
-    this.sharedGeometries.push(sweepGeo);
-
+    // 3D curved L-shaped courtyard cyclorama sweep (skipped in liteMode)
     this.bgBackMat = new MeshBasicMaterial({ color: 0xffffff, depthWrite: true });
     this.bgFrontMat = new MeshBasicMaterial({
       color: 0xffffff,
@@ -287,41 +298,59 @@ export class JunqiSceneController {
     });
     this.sharedMaterials.push(this.bgBackMat, this.bgFrontMat);
 
-    const sweepBack = new Mesh(sweepGeo, this.bgBackMat);
-    sweepBack.position.y = -0.02;
-    this.scene.add(sweepBack);
+    if (!this.liteMode) {
+      const sweepGeo = buildCurvedCourtyardSweep();
+      this.sharedGeometries.push(sweepGeo);
 
-    const sweepFront = new Mesh(sweepGeo, this.bgFrontMat);
-    sweepFront.position.y = -0.012;
-    sweepFront.position.z = 0.02;
-    this.scene.add(sweepFront);
+      const sweepBack = new Mesh(sweepGeo, this.bgBackMat);
+      sweepBack.position.y = -0.02;
+      this.scene.add(sweepBack);
 
-    // Load ONLY the currently active courtyard texture on startup (saves ~80% bandwidth & ~18MB GPU VRAM!)
-    this.ensureCourtyardTexture(this.activePreset.id);
+      const sweepFront = new Mesh(sweepGeo, this.bgFrontMat);
+      sweepFront.position.y = -0.012;
+      sweepFront.position.z = 0.02;
+      this.scene.add(sweepFront);
 
-    // Lighting rig
+      // Load ONLY the currently active courtyard texture on startup (saves ~80% bandwidth & ~18MB GPU VRAM!)
+      this.ensureCourtyardTexture(this.activePreset.id);
+    }
+
+    // Lighting rig (flat shadow-free lighting in liteMode; full courtyard rig otherwise)
     this.hemiLight = new HemisphereLight(
-      this.activePreset.hemiSkyColor,
-      this.activePreset.hemiGroundColor,
-      this.activePreset.hemiIntensity
+      this.liteMode ? 0xf6eedf : this.activePreset.hemiSkyColor,
+      this.liteMode ? 0x3b3228 : this.activePreset.hemiGroundColor,
+      this.liteMode ? 1.35 : this.activePreset.hemiIntensity
     );
     this.scene.add(this.hemiLight);
 
-    this.dirLight = new DirectionalLight(this.activePreset.dirLightColor, this.activePreset.dirLightIntensity);
-    this.dirLight.position.set(...this.activePreset.dirLightPos);
-    this.dirLight.castShadow = true;
-    this.dirLight.shadow.mapSize.set(1024, 1024);
-    this.dirLight.shadow.camera.near = 2;
-    this.dirLight.shadow.camera.far = 38;
-    const d = 10.5;
-    this.dirLight.shadow.camera.left = -d;
-    this.dirLight.shadow.camera.right = d;
-    this.dirLight.shadow.camera.top = d;
-    this.dirLight.shadow.camera.bottom = -d;
-    this.dirLight.shadow.bias = -0.0004;
+    this.dirLight = new DirectionalLight(
+      this.liteMode ? 0xfff5e4 : this.activePreset.dirLightColor,
+      this.liteMode ? 1.05 : this.activePreset.dirLightIntensity
+    );
+    if (this.liteMode) {
+      this.dirLight.position.set(0, 14, 4);
+      this.dirLight.castShadow = false;
+    } else {
+      this.dirLight.position.set(...this.activePreset.dirLightPos);
+      this.dirLight.castShadow = true;
+      this.dirLight.shadow.mapSize.set(1024, 1024);
+      this.dirLight.shadow.camera.near = 2;
+      this.dirLight.shadow.camera.far = 38;
+      const d = 10.5;
+      this.dirLight.shadow.camera.left = -d;
+      this.dirLight.shadow.camera.right = d;
+      this.dirLight.shadow.camera.top = d;
+      this.dirLight.shadow.camera.bottom = -d;
+      this.dirLight.shadow.bias = -0.0004;
+    }
     this.scene.add(this.dirLight);
 
-    this.lampLight = new PointLight(this.activePreset.lampColor, this.activePreset.lampIntensity, 34, 1.25);
+    this.lampLight = new PointLight(
+      this.activePreset.lampColor,
+      this.liteMode ? 0 : this.activePreset.lampIntensity,
+      34,
+      1.25
+    );
     this.lampLight.position.set(0.2, 6.2, 0.8);
     this.lampLight.castShadow = false;
     this.scene.add(this.lampLight);
@@ -429,7 +458,9 @@ export class JunqiSceneController {
       this.attackMarkers.set(i, atkMarker);
     }
 
-    this.buildRainParticles();
+    if (!this.liteMode) {
+      this.buildRainParticles();
+    }
 
     // Initialize Web Worker for off-main-thread AI search
     this.initAIWorker();
@@ -438,9 +469,6 @@ export class JunqiSceneController {
     const saved = loadSavedMatch();
     if (saved) {
       this.engine.importSnapshot(saved);
-      if (this.engine.phase !== GamePhase.Playing) {
-        this.matchLearned = true;
-      }
       const lastMove = loadLastMove();
       if (lastMove) {
         this.showLastMoveIndicator(lastMove);
@@ -463,9 +491,11 @@ export class JunqiSceneController {
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(this.container.clientWidth || window.innerWidth, this.container.clientHeight || window.innerHeight);
     renderer.toneMapping = ACESFilmicToneMapping;
-    renderer.toneMappingExposure = this.activePreset.exposure;
-    renderer.shadowMap.enabled = true;
-    renderer.shadowMap.type = PCFSoftShadowMap;
+    renderer.toneMappingExposure = this.liteMode ? 1.0 : this.activePreset.exposure;
+    renderer.shadowMap.enabled = !this.liteMode;
+    if (!this.liteMode) {
+      renderer.shadowMap.type = PCFSoftShadowMap;
+    }
 
     await renderer.init();
     if (this.disposed) {
@@ -486,7 +516,9 @@ export class JunqiSceneController {
     window.addEventListener('pointerup', this.boundPointerUp);
     window.addEventListener('pointercancel', this.boundPointerUp);
 
-    this.applyPresetInstant(this.activePreset);
+    if (!this.liteMode) {
+      this.applyPresetInstant(this.activePreset);
+    }
     this.emitState();
 
     // Warm up GPU pipelines & upload paper/piece textures ONCE during init (before Menu interaction!)
@@ -499,14 +531,16 @@ export class JunqiSceneController {
     this.cameraRig.camera.position.copy(prevPos);
     this.cameraRig.camera.quaternion.copy(prevQuat);
 
-    // Check local clock every 60s to smoothly cross-fade courtyard mood across dawn/day/dusk/night
-    this.autoWeatherTimer = window.setInterval(() => {
-      if (this.disposed) return;
-      const desired = resolveAutoWeatherPreset(this.daytimeChoice);
-      if (desired !== this.targetPreset.id) {
-        this.setWeatherPreset(desired);
-      }
-    }, 60_000);
+    if (!this.liteMode) {
+      // Check local clock every 60s to smoothly cross-fade courtyard mood across dawn/day/dusk/night
+      this.autoWeatherTimer = window.setInterval(() => {
+        if (this.disposed) return;
+        const desired = resolveAutoWeatherPreset(this.daytimeChoice);
+        if (desired !== this.targetPreset.id) {
+          this.setWeatherPreset(desired);
+        }
+      }, 60_000);
+    }
 
     this.lastTime = performance.now();
     this.loop(this.lastTime);
@@ -541,11 +575,11 @@ export class JunqiSceneController {
     saveMatch(this.engine.exportSnapshot());
     saveLastMove(null);
     this.rebuildBoardVisuals();
-    this.showToast('新局开始：点击任意暗子翻开定色');
     this.emitState();
   }
 
   setWeatherPreset(id: WeatherPresetId): void {
+    if (this.liteMode) return;
     this.audio.unlock();
     const next = getWeatherPreset(id);
     if (next.id === this.targetPreset.id && this.weatherLerp >= 1) return;
@@ -570,9 +604,16 @@ export class JunqiSceneController {
     this.emitState();
   }
 
-  resetAIBrain(): void {
-    this.aiBrain = resetSavedAIBrain();
+  setDifficultyTier(tier: DifficultyTierId): void {
+    this.difficultyTier = tier;
+    saveDifficultyTier(tier);
+    const spec = getDifficultyTier(tier);
+    this.showToast(`已切换难度：${spec.label}（${spec.shortDesc}）`);
     this.emitState();
+  }
+
+  getDifficultyTier(): DifficultyTierId {
+    return this.difficultyTier;
   }
 
   async loadLocalOnnxModel(file: File): Promise<void> {
@@ -596,10 +637,13 @@ export class JunqiSceneController {
     }
   }
 
-  unloadOnnxModel(): void {
+  restoreDefaultModel(): void {
     if (!this.aiWorker) return;
-    const req: AIWorkerRequest = { type: 'unload_model' };
+    const req: AIWorkerRequest = this.liteMode
+      ? { type: 'init_default_model', urls: ['/models/junqi_s5_egg_int4.jzw'] }
+      : { type: 'init_default_model' };
     this.aiWorker.postMessage(req);
+    this.showToast('正在恢复默认神经网络 AI');
   }
 
   updateRules(partial: Partial<GameRulesConfig>): void {
@@ -616,6 +660,8 @@ export class JunqiSceneController {
     this.audio.unlock();
     if (this.isAiThinking || this.isAnimatingAction) return;
     if (this.engine.undo()) {
+      this.pendingAiDrawOffer = false;
+      this.pendingDrawReqId = null;
       this.clearSelection();
       this.fx.clearAll();
       this.clearLastMoveIndicator();
@@ -636,21 +682,96 @@ export class JunqiSceneController {
     this.cancelPendingAI();
     this.engine.resign(PlayerSlot.Player0);
     saveMatch(this.engine.exportSnapshot());
-    this.recordMatchLearningIfNeeded();
     this.cameraRig.setDramaticTilt(true);
     this.audio.playResult(false);
     this.emitState();
   }
 
-  agreeDraw(): void {
+  agreeDraw(toastMessage = '双方求和'): void {
     this.audio.unlock();
     this.cancelPendingAI();
+    this.pendingAiDrawOffer = false;
+    this.pendingDrawReqId = null;
+    this.drawState = createDrawNegotiationState();
     this.engine.agreeDraw();
     saveMatch(this.engine.exportSnapshot());
-    this.recordMatchLearningIfNeeded();
     this.cameraRig.setDramaticTilt(true);
-    this.showToast('双方求和');
+    this.showToast(toastMessage, 'draw');
     this.emitState();
+  }
+
+  requestDraw(): void {
+    this.audio.unlock();
+    if (this.engine.phase !== GamePhase.Playing) return;
+    if (this.pendingAiDrawOffer) {
+      this.acceptAiDrawOffer();
+      return;
+    }
+    if (this.pendingDrawReqId !== null) return;
+
+    const tier = getDifficultyTier(this.difficultyTier);
+    const preCheck = evaluateHumanDrawRequest({
+      state: this.drawState,
+      tier,
+      totalSteps: this.engine.stats.totalSteps,
+      stepsSinceLastCapture: this.engine.stats.stepsSinceLastCapture,
+      aiEval: this.lastAiEval ?? 0
+    });
+    if (preCheck.reason === 'early' || preCheck.reason === 'cooldown') {
+      this.showToast(preCheck.toast, 'draw');
+      this.emitState();
+      return;
+    }
+
+    if (!this.aiWorker || !this.aiModelName) {
+      this.showToast('AI 模型尚未就绪，请稍后再试', 'draw');
+      this.emitState();
+      return;
+    }
+
+    const reqId = ++this.workerRequestSeq;
+    this.pendingDrawReqId = reqId;
+    const req: AIWorkerRequest = {
+      type: 'evaluate',
+      requestId: reqId,
+      snapshot: this.engine.exportSnapshot(),
+      rules: { ...this.engine.rules },
+      difficulty: this.difficultyTier,
+      recentMoves: [...this.recentAiMoves],
+      lastFocusNode: this.lastFocusNode
+    };
+    this.aiWorker.postMessage(req);
+  }
+
+  acceptAiDrawOffer(): void {
+    if (!this.pendingAiDrawOffer || this.engine.phase !== GamePhase.Playing) return;
+    this.agreeDraw();
+  }
+
+  declineAiDrawOffer(): void {
+    if (!this.pendingAiDrawOffer) return;
+    this.pendingAiDrawOffer = false;
+    this.drawState = markAiDrawDeclined(this.drawState, this.engine.stats.totalSteps);
+    this.showToast('已拒绝求和，继续战斗', 'draw');
+    this.emitState();
+  }
+
+  private applyHumanDrawDecision(aiEval: number): void {
+    const tier = getDifficultyTier(this.difficultyTier);
+    const decision = evaluateHumanDrawRequest({
+      state: this.drawState,
+      tier,
+      totalSteps: this.engine.stats.totalSteps,
+      stepsSinceLastCapture: this.engine.stats.stepsSinceLastCapture,
+      aiEval
+    });
+    if (decision.accepted) {
+      this.agreeDraw(decision.toast);
+    } else {
+      this.drawState = markHumanDrawDeclined(this.drawState, this.engine.stats.totalSteps);
+      this.showToast(decision.toast, 'draw');
+      this.emitState();
+    }
   }
 
   dispose(): void {
@@ -719,22 +840,54 @@ export class JunqiSceneController {
           this.aiBackend = msg.loaded ? msg.backend : null;
           this.aiModelError = msg.error;
           this.emitState();
+          if (
+            msg.loaded &&
+            this.cameraRig.viewMode === 'play' &&
+            this.engine.rules.isPvE &&
+            this.engine.phase === GamePhase.Playing &&
+            this.engine.currentTurn === PlayerSlot.Player1 &&
+            !this.isAiThinking
+          ) {
+            this.scheduleAIMove();
+          }
+          return;
+        }
+        if (msg.type === 'eval') {
+          if (msg.requestId === this.pendingDrawReqId) {
+            this.pendingDrawReqId = null;
+            if (this.engine.phase === GamePhase.Playing) {
+              if (!msg.ok) {
+                this.showToast('AI 评估暂不可用，请稍后再试', 'draw');
+                this.emitState();
+              } else {
+                const aiEval =
+                  this.engine.currentTurn === PlayerSlot.Player1 ? msg.predictedEval : -msg.predictedEval;
+                this.applyHumanDrawDecision(aiEval);
+              }
+            }
+          }
           return;
         }
         if (msg.requestId === this.pendingAiReqId) {
+          if (msg.error) {
+            this.aiModelError = msg.error;
+          }
           this.handleAIResult(msg.action, msg.predictedEval);
         }
       };
       worker.onerror = () => {
         if (this.disposed) return;
         this.aiWorker = null;
-        if (this.pendingAiReqId !== null) {
-          this.runFallbackAI();
-        }
+        this.aiModelName = null;
+        this.aiBackend = null;
+        this.aiModelError = 'AI 线程异常，请刷新页面重试';
+        this.cancelPendingAI();
+        this.emitState();
       };
       this.aiWorker = worker;
-      // Quietly check if a trained model was placed in public/models/junqi_zero.onnx
-      const initReq: AIWorkerRequest = { type: 'init_default_model' };
+      const initReq: AIWorkerRequest = this.liteMode
+        ? { type: 'init_default_model', urls: ['/models/junqi_s5_egg_int4.jzw'] }
+        : { type: 'init_default_model' };
       worker.postMessage(initReq);
     } catch {
       this.aiWorker = null;
@@ -743,10 +896,10 @@ export class JunqiSceneController {
 
   private handleAIResult(action: MoveAction | null, predictedEval: number): void {
     this.pendingAiReqId = null;
+    this.pendingDrawReqId = null;
     this.isAiThinking = false;
     if (Number.isFinite(predictedEval)) {
-      this.matchEvalSum += predictedEval;
-      this.matchEvalCount += 1;
+      this.lastAiEval = predictedEval;
     }
     if (action && this.engine.phase === GamePhase.Playing && this.engine.currentTurn === PlayerSlot.Player1) {
       if (action.type === ActionType.Move) {
@@ -759,18 +912,14 @@ export class JunqiSceneController {
     }
   }
 
-  private runFallbackAI(): void {
-    const { action, predictedEval } = this.fallbackAI.chooseActionWithEval(this.engine, {
-      brain: this.aiBrain,
-      recentMoves: this.recentAiMoves,
-      lastFocusNode: this.lastFocusNode
-    });
-    this.handleAIResult(action, predictedEval);
-  }
-
   private scheduleAIMove(): void {
     if (!this.engine.rules.isPvE || this.engine.phase !== GamePhase.Playing) return;
     if (this.engine.currentTurn !== PlayerSlot.Player1) return;
+    if (!this.aiWorker || !this.aiModelName) {
+      this.isAiThinking = false;
+      this.emitState();
+      return;
+    }
 
     this.isAiThinking = true;
     this.emitState();
@@ -783,8 +932,9 @@ export class JunqiSceneController {
         this.emitState();
         return;
       }
-      if (!this.aiWorker) {
-        this.runFallbackAI();
+      if (!this.aiWorker || !this.aiModelName) {
+        this.isAiThinking = false;
+        this.emitState();
         return;
       }
       const reqId = ++this.workerRequestSeq;
@@ -794,7 +944,7 @@ export class JunqiSceneController {
         requestId: reqId,
         snapshot: this.engine.exportSnapshot(),
         rules: { ...this.engine.rules },
-        brain: this.aiBrain,
+        difficulty: this.difficultyTier,
         recentMoves: [...this.recentAiMoves],
         lastFocusNode: this.lastFocusNode
       };
@@ -808,6 +958,7 @@ export class JunqiSceneController {
       this.aiTimer = null;
     }
     this.pendingAiReqId = null;
+    this.pendingDrawReqId = null;
     this.isAiThinking = false;
   }
 
@@ -910,16 +1061,6 @@ export class JunqiSceneController {
     saveMatch(this.engine.exportSnapshot());
     saveLastMove(evt);
     this.lastFocusNode = evt.toNode;
-    if (evt.actor === PlayerSlot.Player0) {
-      if (evt.actionType === ActionType.Flip) {
-        this.matchPlayerFlips += 1;
-      } else {
-        this.matchPlayerMoves += 1;
-        if (this.graph.nodes[evt.toNode]?.type === NodeType.Camp) {
-          this.matchPlayerCampMoves += 1;
-        }
-      }
-    }
     this.clearSelection();
     this.showLastMoveIndicator(evt);
     this.isAnimatingAction = true;
@@ -959,16 +1100,6 @@ export class JunqiSceneController {
           this.audio.playEngineerReveal();
         }
       }
-      if (evt.assignedColors) {
-        const p0Color = this.engine.player0Side === Side.Red ? '红方' : '蓝方';
-        this.showToast(`定色完成：你执${p0Color}`);
-      } else if (evt.flagExposed) {
-        this.showToast(`军旗暴露！需先清除对方 3 颗地雷`);
-      } else if (evt.attackerRank !== null) {
-        const sideLabel = evt.actorSide === Side.Red ? '红方' : '蓝方';
-        this.showToast(`${sideLabel}翻开「${RANK_LABELS[evt.attackerRank]}」`);
-      }
-
       window.setTimeout(() => this.onActionAnimComplete(evt), 380);
     } else {
       const attackerVp = this.visualPieces.get(evt.attackerPieceId);
@@ -1016,7 +1147,6 @@ export class JunqiSceneController {
           if (evt.defenderRank === PieceRank.Landmine) {
             this.fx.spawnMineDisarm(tPos);
             this.audio.playMineDisarm();
-            this.showToast('排雷成功！');
           } else if (evt.defenderRank === PieceRank.Flag) {
             this.fx.spawnVictoryFlag(tPos, evt.actorSide);
             this.audio.playFlagVictory();
@@ -1064,7 +1194,6 @@ export class JunqiSceneController {
             this.audio.playEqualClash();
             this.triggerShake(0.14, 0.18);
           }
-          this.showToast('同归于尽！');
         } else {
           this.audio.playFlip();
         }
@@ -1088,13 +1217,31 @@ export class JunqiSceneController {
   private onActionAnimComplete(evt: BattleEvent): void {
     this.isAnimatingAction = false;
     if (evt.resultingPhase !== GamePhase.Playing) {
-      this.recordMatchLearningIfNeeded();
       this.cameraRig.setDramaticTilt(true);
       if (evt.resultingReason !== EndReason.FlagCaptured) {
         this.audio.playResult(evt.resultingPhase === GamePhase.Player0Win);
       }
       this.emitState();
       return;
+    }
+
+    if (evt.actor === PlayerSlot.Player0 && this.pendingAiDrawOffer) {
+      this.pendingAiDrawOffer = false;
+    } else if (
+      evt.actor === PlayerSlot.Player1 &&
+      this.engine.rules.isPvE &&
+      this.lastAiEval !== null &&
+      evaluateAiDrawOffer({
+        state: this.drawState,
+        tier: getDifficultyTier(this.difficultyTier),
+        totalSteps: this.engine.stats.totalSteps,
+        stepsSinceLastCapture: this.engine.stats.stepsSinceLastCapture,
+        aiEval: this.lastAiEval,
+        hasRepetition: hasRecentMoveRepetition(this.recentAiMoves)
+      })
+    ) {
+      this.pendingAiDrawOffer = true;
+      this.drawState = markAiDrawOffered(this.drawState, this.engine.stats.totalSteps);
     }
 
     this.emitState();
@@ -1105,41 +1252,11 @@ export class JunqiSceneController {
 
   private resetMatchLearningCounters(): void {
     this.recentAiMoves.length = 0;
+    this.drawState = createDrawNegotiationState();
+    this.pendingAiDrawOffer = false;
+    this.pendingDrawReqId = null;
+    this.lastAiEval = null;
     this.lastFocusNode = null;
-    this.matchPlayerFlips = 0;
-    this.matchPlayerMoves = 0;
-    this.matchPlayerCampMoves = 0;
-    this.matchEvalSum = 0;
-    this.matchEvalCount = 0;
-    this.matchLearned = false;
-  }
-
-  private recordMatchLearningIfNeeded(): void {
-    if (this.matchLearned || this.engine.phase === GamePhase.Playing) return;
-    // Ignore instant resign/draw with fewer than 4 total steps so brain doesn't learn from aborted starts
-    if (this.engine.stats.totalSteps < 4) return;
-    this.matchLearned = true;
-
-    const aiResult: 1 | -1 | 0 =
-      this.engine.phase === GamePhase.Player1Win ? 1 : this.engine.phase === GamePhase.Player0Win ? -1 : 0;
-    const p0IsRed = this.engine.player0Side === Side.Red;
-    const playerBombTrades = p0IsRed ? this.engine.stats.redBombTrades : this.engine.stats.blueBombTrades;
-    const playerMinesCleared = p0IsRed ? this.engine.stats.redMinesCleared : this.engine.stats.blueMinesCleared;
-    const aiMinesCleared = p0IsRed ? this.engine.stats.blueMinesCleared : this.engine.stats.redMinesCleared;
-    const avgPredictedEval = this.matchEvalCount > 0 ? this.matchEvalSum / this.matchEvalCount : 0;
-
-    this.aiBrain = evolveAIBrain(this.aiBrain, {
-      aiResult,
-      totalSteps: this.engine.stats.totalSteps,
-      playerFlips: this.matchPlayerFlips,
-      playerMoves: this.matchPlayerMoves,
-      playerCampMoves: this.matchPlayerCampMoves,
-      playerBombTrades,
-      playerMinesCleared,
-      aiMinesCleared,
-      avgPredictedEval
-    });
-    saveAIBrain(this.aiBrain);
   }
 
   private triggerShake(intensity: number, duration: number): void {
@@ -1305,9 +1422,9 @@ export class JunqiSceneController {
     this.legalTargetsForSelected.clear();
   }
 
-  private showToast(text: string): void {
+  private showToast(text: string, kind: 'info' | 'draw' = 'info'): void {
     this.lastToast = text;
-    this.onToast?.(text);
+    this.onToast?.(text, kind);
   }
 
   // --- Pointer & Long-Press Input ---
@@ -1665,8 +1782,9 @@ export class JunqiSceneController {
       player1Side: this.engine.player1Side,
       isAiThinking: this.isAiThinking,
       canUndo: this.engine.rules.allowUndo && this.engine.undoHistoryCount > 0 && !this.isAiThinking,
-      aiLevel: getAIBrainLevel(this.aiBrain),
-      aiGamesPlayed: this.aiBrain.gamesPlayed,
+      difficultyTier: this.difficultyTier,
+      pendingAiDrawOffer: this.pendingAiDrawOffer,
+      drawCooldownRemaining: getDrawCooldownRemaining(this.drawState, this.engine.stats.totalSteps),
       aiModelName: this.aiModelName,
       aiBackend: this.aiBackend,
       aiModelError: this.aiModelError,
@@ -1682,10 +1800,14 @@ export class JunqiSceneController {
     const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
     this.lastTime = now;
 
-    this.updateWeather(dt);
+    if (!this.liteMode) {
+      this.updateWeather(dt);
+    }
     this.updateAnimations(dt);
     this.fx.update(dt);
-    this.updateRain(dt);
+    if (!this.liteMode) {
+      this.updateRain(dt);
+    }
     this.cameraRig.update(dt);
 
     // Subtle micro-shake on bomb explosion / equal-rank clash

@@ -199,6 +199,8 @@ def _collect_rollout_v4(
     iter_seed: int,
     rng: np.random.Generator,
     active_k: int | None = None,
+    gf_dim: int = GLOBAL_FEATURES_V4,
+    act_dim: int = ACTION_SPACE_V4,
 ) -> tuple[dict[str, np.ndarray], dict[str, float]]:
     """Zero-copy Rust `PgEnvBatch(mutual_draw=True)` rollout with 3-tier league & compact CSR masks."""
     n_games = cfg.parallel_games
@@ -274,9 +276,12 @@ def _collect_rollout_v4(
             sp_bytes, gl_bytes, off_bytes, act_bytes = env.encode_batch(grp)
             sp_np = np.frombuffer(sp_bytes, dtype=np.float32).reshape(b, SPATIAL_CHANNELS, NODE_COUNT)
             gl_np = np.frombuffer(gl_bytes, dtype=np.float32).reshape(b, GLOBAL_FEATURES_V4)
-            if not cfg.mutual_draw:
+            if gf_dim != GLOBAL_FEATURES_V4:
+                gl_np = gl_np[:, :gf_dim].copy()
+            elif not cfg.mutual_draw:
                 gl_np = gl_np.copy()
                 gl_np[:, 32:35] = 0.0
+            if not cfg.mutual_draw:
                 raw_offs = np.frombuffer(off_bytes, dtype=np.uint32)
                 raw_acts = np.frombuffer(act_bytes, dtype=np.uint16)
                 f_offs = np.empty((b + 1,), dtype=np.uint32)
@@ -293,11 +298,11 @@ def _collect_rollout_v4(
             mx.eval(logits_mx, vals_mx)
             logits_np = np.asarray(logits_mx, dtype=np.float32)
             vals_np = np.asarray(vals_mx, dtype=np.float32)
-            if not cfg.mutual_draw:
+            if not cfg.mutual_draw and act_dim > ACTION_SPACE:
                 logits_np = logits_np.copy()
                 logits_np[:, ACTION_SPACE:] = -1e9
             ch_bytes, lp_bytes = env.sample_and_step(
-                grp, logits_np.tobytes(), ACTION_SPACE_V4, off_bytes, act_bytes, temp
+                grp, logits_np.tobytes(), act_dim, off_bytes, act_bytes, temp
             )
             chosen = np.frombuffer(ch_bytes, dtype=np.int32)
             old_lps = np.frombuffer(lp_bytes, dtype=np.float32)
@@ -329,9 +334,12 @@ def _collect_rollout_v4(
             sp_bytes, gl_bytes, off_bytes, act_bytes = env.encode_batch(grp)
             sp_np = np.frombuffer(sp_bytes, dtype=np.float32).reshape(b, SPATIAL_CHANNELS, NODE_COUNT)
             gl_np = np.frombuffer(gl_bytes, dtype=np.float32).reshape(b, GLOBAL_FEATURES_V4)
-            if not cfg.mutual_draw:
+            if gf_dim != GLOBAL_FEATURES_V4:
+                gl_np = gl_np[:, :gf_dim].copy()
+            elif not cfg.mutual_draw:
                 gl_np = gl_np.copy()
                 gl_np[:, 32:35] = 0.0
+            if not cfg.mutual_draw:
                 raw_offs = np.frombuffer(off_bytes, dtype=np.uint32)
                 raw_acts = np.frombuffer(act_bytes, dtype=np.uint16)
                 f_offs = np.empty((b + 1,), dtype=np.uint32)
@@ -348,11 +356,11 @@ def _collect_rollout_v4(
             logits_mx, _ = runner.forward_with_loops(mx.array(sp_np), mx.array(gl_np), k)
             mx.eval(logits_mx)
             logits_np = np.asarray(logits_mx, dtype=np.float32)
-            if not cfg.mutual_draw:
+            if not cfg.mutual_draw and act_dim > ACTION_SPACE:
                 logits_np = logits_np.copy()
                 logits_np[:, ACTION_SPACE:] = -1e9
             o_temp = wild_temp if is_wild else std_o_temp
-            env.sample_and_step(grp, logits_np.tobytes(), ACTION_SPACE_V4, off_bytes, act_bytes, o_temp)
+            env.sample_and_step(grp, logits_np.tobytes(), act_dim, off_bytes, act_bytes, o_temp)
 
         if g7_games:
             env.step_g7(g7_games, g7_temps)
@@ -495,6 +503,12 @@ def pg_v4_train_loop(cfg: PGV4Config) -> Path:
 
     model, model_cfg, start_iter = load_pt_into_mlx(cfg.resume)
     assert model_cfg.arch == "looped_transformer", f"Expected looped_transformer, got {model_cfg.arch}"
+    gf_dim = int(getattr(model_cfg, "global_features", GLOBAL_FEATURES_V4))
+    has_draw_head = bool(getattr(model_cfg, "enable_mutual_draw", False))
+    act_dim = ACTION_SPACE_V4 if has_draw_head else ACTION_SPACE
+    if not has_draw_head and cfg.mutual_draw:
+        print("[v4 PG] Note: checkpoint has no draw_head -> forcing mutual_draw=False", flush=True)
+        cfg.mutual_draw = False
     self_p = max(0.0, 1.0 - cfg.recent_pool_prob - cfg.milestone_pool_prob)
     print(
         f"[v4 PG] Loaded {cfg.resume} (iter={start_iter}) | "
@@ -616,7 +630,8 @@ def pg_v4_train_loop(cfg: PGV4Config) -> Path:
         active_k = loop_choices[(it - 1) % len(loop_choices)] if cfg.k_per_iter == 1 else None
         t0 = time.perf_counter()
         batch, stats = _collect_rollout_v4(
-            learner_runner, opp_pool, cfg, loop_choices, cfg.seed + it, rng, active_k=active_k
+            learner_runner, opp_pool, cfg, loop_choices, cfg.seed + it, rng, active_k=active_k,
+            gf_dim=gf_dim, act_dim=act_dim,
         )
         roll_sec = time.perf_counter() - t0
         total_games += int(stats["games"])
@@ -652,10 +667,10 @@ def pg_v4_train_loop(cfg: PGV4Config) -> Path:
             if chunks:
                 eff_bs = max(int(sub.shape[0]) for _, sub in chunks)
                 legal_bufs = [
-                    np.empty((eff_bs, ACTION_SPACE_V4), dtype=np.bool_),
-                    np.empty((eff_bs, ACTION_SPACE_V4), dtype=np.bool_),
+                    np.empty((eff_bs, act_dim), dtype=np.bool_),
+                    np.empty((eff_bs, act_dim), dtype=np.bool_),
                 ]
-                zero_ref = mx.zeros((eff_bs, ACTION_SPACE_V4), dtype=mx.float32) if kl_coef == 0.0 else None
+                zero_ref = mx.zeros((eff_bs, act_dim), dtype=mx.float32) if kl_coef == 0.0 else None
                 pl_acc = mx.array(0.0, dtype=mx.float32)
                 vl_acc = mx.array(0.0, dtype=mx.float32)
                 kl_acc = mx.array(0.0, dtype=mx.float32)

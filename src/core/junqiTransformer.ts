@@ -1,12 +1,20 @@
 /**
  * Zero-dependency pure TypeScript inference engine for Junqi-Zero's Graph-Biased Transformer.
  *
- * Parses standard ONNX `.onnx` files exported by `junqi-zero/python/junqi_zero/export_onnx.py`
- * directly in memory (supporting both FP16 and FP32 models of any depth/width), completely
- * replacing the 14–27 MiB `onnxruntime-web` WASM binary with ~10 KB of typed-array code.
+ * Supports both compact protobuf-free `JZW1` binary weights (`FP16` / `INT8` / `INT4`,
+ * exported by `export_jzw.py`) and legacy `.onnx` files (`FP16` / `FP32`, exported by
+ * `export_onnx.py`), replacing the 14–27 MiB `onnxruntime-web` WASM runtime with pure typed arrays.
  */
 
 import { float16BitsToFloat32, float32ToFloat16Bits } from './float16';
+import {
+  isJzwBuffer,
+  ONNX_FLOAT,
+  ONNX_FLOAT16,
+  ParsedOnnxGraph,
+  ParsedTensor,
+  parseJzwGraph
+} from './jzwParser';
 import {
   NEURAL_ACTION_SPACE,
   NEURAL_COLS,
@@ -17,26 +25,11 @@ import {
 } from './neuralEncoder';
 import type { NeuralEvalOutput } from './neuralIsmcts';
 
+export { isJzwBuffer, parseJzwGraph };
+export type { ParsedOnnxGraph, ParsedTensor };
+
 const NUM_GRAPH_RELATIONS = 8;
 const RMS_EPS = 1e-6;
-
-// ONNX TensorProto DataType enum values
-const ONNX_FLOAT = 1;
-const ONNX_FLOAT16 = 10;
-
-export interface ParsedTensor {
-  name: string;
-  dims: number[];
-  dataType: number;
-  data: Float32Array;
-}
-
-export interface ParsedOnnxGraph {
-  inputIsFp16: boolean;
-  initializers: Map<string, ParsedTensor>;
-  /** Maps ONNX MatMul node name (e.g. "/blocks.0/qkv/MatMul") -> initializer name */
-  matMulWeights: Map<string, string>;
-}
 
 /** Minimal zero-dependency protobuf wire reader for ONNX ModelProto/GraphProto/TensorProto. */
 class ProtoReader {
@@ -530,6 +523,7 @@ function rmsNormVec(
  */
 export class JunqiTransformer {
   public readonly isFp16: boolean;
+  public readonly quantLabel: string;
   public readonly isLooped: boolean;
   public readonly globalFeatures: number;
   public readonly actionSpace: number;
@@ -613,8 +607,9 @@ export class JunqiTransformer {
   private readonly drawBuf: Float32Array;
 
   constructor(buffer: ArrayBuffer) {
-    const graph = parseOnnxGraph(buffer);
+    const graph = isJzwBuffer(buffer) ? parseJzwGraph(buffer) : parseOnnxGraph(buffer);
     this.isFp16 = graph.inputIsFp16;
+    this.quantLabel = graph.quantLabel ?? (graph.inputIsFp16 ? 'FP16' : 'FP32');
 
     const getInit = (name: string): ParsedTensor => {
       const t = graph.initializers.get(name);
@@ -696,7 +691,7 @@ export class JunqiTransformer {
 
     const isLooped = graph.initializers.has('loop_blocks.0.norm1.weight');
     this.isLooped = isLooped;
-    this.loopInjectScale = 0.25;
+    this.loopInjectScale = graph.loopInjectScale ?? 0.25;
 
     if (isLooped) {
       const firstRelBias = getInit('loop_blocks.0.rel_bias.weight');
@@ -713,7 +708,7 @@ export class JunqiTransformer {
       const lse = getInit('loop_step_emb.weight');
       this.loopStepEmb = lse.data;
       this.maxLoops = lse.dims[0];
-      this.activeLoops = Math.min(3, this.maxLoops);
+      this.activeLoops = Math.max(1, Math.min(graph.defaultLoops ?? 3, this.maxLoops));
       this.numBlocks = this.inBlocks.length + this.loopBlocks.length + this.outBlocks.length;
       this.ffnHidden = this.loopBlocks[0].wGate.outDim;
     } else {
