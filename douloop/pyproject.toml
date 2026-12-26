@@ -1,0 +1,28 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "douloop"
+version = "0.1.0"
+description = "Rule-Conditioned Dual-Stream Transformer + CTDE training framework for DouDizhu (3P/4P)"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "torch>=2.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "maturin>=1.7",
+]
+mlx = [
+    "mlx>=0.22; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[tool.maturin]
+manifest-path = "rust/Cargo.toml"
+python-source = "python"
+module-name = "douloop._core"
+features = ["pyo3/extension-module"]

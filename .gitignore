@@ -25,3 +25,15 @@ junqi-zero/**/__pycache__/
 junqi-zero/**/*.so
 junqi-zero/**/*.pyd
 junqi-zero/*.egg-info/
+
+# DouLoop training artifacts & external teacher repos
+douloop/.venv/
+douloop/.pytest_cache/
+douloop/target/
+douloop/rust/target/
+douloop/runs/
+douloop/third_party/
+douloop/**/__pycache__/
+douloop/**/*.so
+douloop/**/*.pyd
+douloop/*.egg-info/
