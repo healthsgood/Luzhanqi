@@ -37,6 +37,10 @@ struct Slot {
     ep_steps: u32,
 }
 
+pub fn select_candidates_pub(legal: &[CardSet], hand: &CardSet, m_cap: usize, out: &mut Vec<usize>) {
+    select_candidates(legal, hand, m_cap, out);
+}
+
 fn select_candidates(legal: &[CardSet], hand: &CardSet, m_cap: usize, out: &mut Vec<usize>) {
     out.clear();
     let m = legal.len();

@@ -3,10 +3,15 @@ mod cards;
 mod game;
 mod moves;
 mod oracle;
+mod v3;
 
 use pyo3::prelude::*;
 
 use crate::batch::{PyDouLoopEnvBatch, DL_BELIEF_DIM, DL_OPEN_DELTA_DIM};
+use crate::v3::{
+    encode_douloop_v3_into, PyDouLoopV3EnvBatch, DL3_ACT_DIM, DL3_BELIEF_BASIC_DIM,
+    DL3_BELIEF_FULL_DIM, DL3_OPEN_DELTA_DIM, DL3_STATIC_DIM,
+};
 
 use crate::cards::{CardSet, RANKS};
 use crate::game::{
@@ -97,6 +102,11 @@ impl PyGameEngine {
         eng
     }
 
+    fn set_open_mask(&mut self, mask: [bool; 3]) {
+        self.inner.open_mask = mask;
+        self.inner.rules.allow_open_cards = mask[0] || mask[1] || mask[2];
+    }
+
     fn reset(&mut self, seed: u64, seat_rot: usize) {
         self.inner.deal_with_seed(seed, seat_rot);
         self.refresh_legal();
@@ -182,6 +192,33 @@ impl PyGameEngine {
     #[pyo3(signature = (max_hist = 64))]
     fn encode_douloop(&self, max_hist: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
         encode_douloop_obs(&self.inner, &self.cached_legal, max_hist)
+    }
+
+    /// DouLoop v3 zero-cheating encoder (`4x15` thermometer, PDC-grade structure): (static[479], hist[H*24], acts[M*80], rules[12])
+    #[pyo3(signature = (max_hist = 64))]
+    fn encode_douloop_v3(&self, max_hist: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        let m = self.cached_legal.len();
+        let cand_ids: Vec<usize> = (0..m).collect();
+        let mut s_out = vec![0.0f32; DL3_STATIC_DIM];
+        let mut h_out = vec![0.0f32; max_hist * DL_HIST_DIM];
+        let mut hv_out = vec![0u8; max_hist];
+        let mut a_out = vec![0.0f32; m * DL3_ACT_DIM];
+        let mut av_out = vec![0u8; m];
+        let mut r_out = vec![0.0f32; DL_RULE_DIM];
+        encode_douloop_v3_into(
+            &self.inner,
+            &self.cached_legal,
+            &cand_ids,
+            max_hist,
+            m,
+            &mut s_out,
+            &mut h_out,
+            &mut hv_out,
+            &mut a_out,
+            &mut av_out,
+            &mut r_out,
+        );
+        (s_out, h_out, a_out, r_out)
     }
 
     /// Privileged full-info God Critic state (TRAINING ONLY — NEVER passed to Actor!)
@@ -282,9 +319,15 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("DL_GOD_STATIC_DIM", DL_GOD_STATIC_DIM)?;
     m.add("DL_BELIEF_DIM", DL_BELIEF_DIM)?;
     m.add("DL_OPEN_DELTA_DIM", DL_OPEN_DELTA_DIM)?;
+    m.add("DL3_STATIC_DIM", DL3_STATIC_DIM)?;
+    m.add("DL3_ACT_DIM", DL3_ACT_DIM)?;
+    m.add("DL3_OPEN_DELTA_DIM", DL3_OPEN_DELTA_DIM)?;
+    m.add("DL3_BELIEF_FULL_DIM", DL3_BELIEF_FULL_DIM)?;
+    m.add("DL3_BELIEF_BASIC_DIM", DL3_BELIEF_BASIC_DIM)?;
     m.add_class::<PyRulesConfig>()?;
     m.add_class::<PyGameEngine>()?;
     m.add_class::<PyDouLoopEnvBatch>()?;
+    m.add_class::<PyDouLoopV3EnvBatch>()?;
     m.add_function(wrap_pyfunction!(detect_move_type, m)?)?;
     m.add_function(wrap_pyfunction!(min_steps_str, m)?)?;
     Ok(())

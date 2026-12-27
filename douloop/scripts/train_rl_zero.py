@@ -1,14 +1,18 @@
 """Next-gen Apple Silicon (M3 Max / M1 Max) pure RL-Zero PPO engine for 3P DouDizhu.
 
+Supports both:
+  - `feat_ver=2` (`182/32`, backward-compatible with all existing v2 runs & checkpoints)
+  - `feat_ver=3` (`479/80`, `4x15` thermometer, PDC-grade structure, `full30` 5-class belief CE
+    strictly masked to both-opponents-hidden states, `weak-tm-prob` ad-hoc peasant cooperation,
+    default `max_actions=128`, unified `open_vgod` baseline)
+
 Architecture highlights:
-  - Multi-threaded Rust `DouLoopEnvBatch` with zero-copy PyBytes -> np.frombuffer (<0.2ms/step @ B=1024).
+  - Multi-threaded Rust `DouLoopEnvBatch` / `DouLoopV3EnvBatch` with zero-copy PyBytes -> np.frombuffer.
   - Automatic forced-move (`m == 1`) skip in Rust (~15-20% fewer GPU calls).
   - 100% MLX GPU batched rollout in BF16 with dynamic bucket caps & dual Metal fused kernels.
   - Exact T=1.0 categorical sampling (Gumbel-max on GPU) avoiding PPO importance-ratio collapse.
-  - Per-role centered terminal return baseline (zero-sum Win + ADP, optional Spring x2).
-  - Snapshot league (`self` / `recent` / `milestone`, 1 representative opponent/iter for zero batch fragmentation).
-  - Optional training-only belief auxiliary head (`--belief-coef`) for implicit Bayesian card reading.
-  - Works seamlessly for BOTH pure 0-start RL-Zero AND warm-start from `v2` champion (`--init-npz`).
+  - Coarsely bucketed gather for league opponents (eliminates 2x full-batch waste without recompile thrashing).
+  - Optional training-only belief auxiliary head (`--belief-coef`) strictly stripped on save.
 """
 
 from __future__ import annotations
@@ -27,8 +31,7 @@ from mlx.utils import tree_flatten
 import numpy as np
 
 from douloop import _core
-from douloop.mlx_model import MlxDouLoopNet
-from douloop.zero_model import DouLoopZeroNet, ZeroConfig, build_zero_config
+from douloop.zero_model import DouLoopZeroNet, ZeroConfig, build_actor_core, build_zero_config
 from nano_ml.bucketing import BucketSpec, build_bucket_index_lists, iter_bucket_batches
 
 
@@ -39,11 +42,16 @@ def _ceil_cap(val: int, caps: tuple[int, ...]) -> int:
     return caps[-1]
 
 
+def _make_caps(base: tuple[int, ...], top: int) -> tuple[int, ...]:
+    vals = sorted({c for c in base if c < top} | {top})
+    return tuple(vals)
+
+
 def _param_count(mod: nn.Module) -> int:
     return sum(int(np.prod(v.shape)) for _, v in tree_flatten(mod.parameters()))
 
 
-def _unpack_obs(raw, b: int, hc: int, mc: int):
+def _unpack_obs_v2(raw, b: int, hc: int, mc: int):
     sb, hb, hvb, ab, avb, rb, seatb, bfb, max_h, max_m = raw
     s = np.frombuffer(sb, dtype=np.float32).reshape(b, _core.DL_STATIC_FEATS)
     h = np.frombuffer(hb, dtype=np.float32).reshape(b, hc, _core.DL_HIST_DIM)
@@ -56,24 +64,80 @@ def _unpack_obs(raw, b: int, hc: int, mc: int):
     return s, h, hv, a, av, r, seat, bf, int(max_h), int(max_m)
 
 
-def _patch_open_np(s: np.ndarray, r: np.ndarray, od: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Constructs training-only all-open state from blind `(s, r)` + `open_delta[B, 30]`."""
-    s_o = s.copy()
-    r_o = r.copy()
-    s_o[:, 45:60] = od[:, 0:15]
-    s_o[:, 75:90] = od[:, 15:30]
-    s_o[:, 118] = 1.0  # open_mask[next]
-    s_o[:, 119] = 1.0  # open_mask[prev]
-    r_o[:, 2] = 1.0    # allow_open_cards rule bit
-    return s_o, r_o
+def _unpack_obs_v3(raw, env, b: int, hc: int, mc: int, belief_mode: str):
+    sb, hb, hvb, ab, avb, rb, seatb, bf_u8, max_h, max_m = raw
+    s = np.frombuffer(sb, dtype=np.float32).reshape(b, _core.DL3_STATIC_DIM)
+    h = np.frombuffer(hb, dtype=np.float32).reshape(b, hc, _core.DL_HIST_DIM)
+    hv = np.frombuffer(hvb, dtype=np.uint8).reshape(b, hc).astype(bool)
+    a = np.frombuffer(ab, dtype=np.float32).reshape(b, mc, _core.DL3_ACT_DIM)
+    av = np.frombuffer(avb, dtype=np.uint8).reshape(b, mc).astype(bool)
+    r = np.frombuffer(rb, dtype=np.float32).reshape(b, _core.DL_RULE_DIM)
+    seat = np.frombuffer(seatb, dtype=np.uint8).reshape(b)
+    if belief_mode == "full30":
+        bf = np.frombuffer(bf_u8, dtype=np.uint8).reshape(b, _core.DL3_BELIEF_FULL_DIM)
+    else:
+        bf = np.frombuffer(env.last_belief_basic(), dtype=np.float32).reshape(b, _core.DL3_BELIEF_BASIC_DIM)
+    return s, h, hv, a, av, r, seat, bf, int(max_h), int(max_m)
 
 
-def _patch_open_mx(s: mx.array, r: mx.array, od: mx.array) -> tuple[mx.array, mx.array]:
-    """GPU-side open-state patch for `open_vgod` stop-gradient baseline."""
+def _patch_open_v2_mx(s: mx.array, r: mx.array, od: mx.array) -> tuple[mx.array, mx.array]:
+    """GPU-side open-state patch for v2 `open_vgod` baseline (`od: [B, 30]`)."""
     ones2 = mx.ones((s.shape[0], 2), dtype=s.dtype)
-    s_o = mx.concatenate([s[:, :45], od[:, 0:15].astype(s.dtype), s[:, 60:75], od[:, 15:30].astype(s.dtype), s[:, 90:118], ones2, s[:, 120:]], axis=-1)
+    s_o = mx.concatenate(
+        [s[:, :45], od[:, 0:15].astype(s.dtype), s[:, 60:75], od[:, 15:30].astype(s.dtype), s[:, 90:118], ones2, s[:, 120:]],
+        axis=-1,
+    )
     r_o = mx.concatenate([r[:, :2], mx.ones((r.shape[0], 1), dtype=r.dtype), r[:, 3:]], axis=-1)
     return s_o, r_o
+
+
+def _patch_open_v3_mx(s: mx.array, r: mx.array, od: mx.array) -> tuple[mx.array, mx.array]:
+    """GPU-side open-state patch for v3 `open_vgod` baseline (`od: [B, 120]`)."""
+    ones2 = mx.ones((s.shape[0], 2), dtype=s.dtype)
+    s_o = mx.concatenate(
+        [s[:, :305], od[:, 0:120].astype(s.dtype), s[:, 425:476], ones2, s[:, 478:]],
+        axis=-1,
+    )
+    r_o = mx.concatenate([r[:, :2], mx.ones((r.shape[0], 1), dtype=r.dtype), r[:, 3:]], axis=-1)
+    return s_o, r_o
+
+
+def _compute_belief_loss_mx(
+    blg: mx.array,
+    belief_t: mx.array,
+    s: mx.array,
+    feat_ver: int,
+    belief_mode: str,
+) -> tuple[mx.array, mx.array]:
+    """Strictly masked belief loss: ZERO gradient on any state with a revealed opponent.
+
+    In 3P DouDizhu, knowing even 1 opponent's hand determines the other via `others - revealed`,
+    so we mask strictly to `(open_next == 0) & (open_prev == 0)`.
+    For `full30`, we additionally mask out impossible ranks where `others[r] == 0`.
+    """
+    if feat_ver == 3:
+        blind_mask = (s[:, 476] < 0.5) & (s[:, 477] < 0.5)
+    else:
+        blind_mask = (s[:, 118] < 0.5) & (s[:, 119] < 0.5)
+    blind_f = blind_mask.astype(mx.float32)
+    blind_frac = mx.mean(blind_f)
+
+    if belief_mode == "full30":
+        # v3 `tok_pool` starts at offset 122; first 15 dims are `others[r] >= 1`.
+        others_pos = (s[:, 122:137] > 0.5).astype(mx.float32)
+        rank_mask = mx.concatenate([others_pos, others_pos], axis=-1)  # (B, 30)
+        cell_mask = blind_f[:, None] * rank_mask
+        blf = blg.astype(mx.float32)
+        lsm = blf - mx.logsumexp(blf, axis=-1, keepdims=True)
+        nll = -mx.take_along_axis(lsm, belief_t.astype(mx.int32)[:, :, None], axis=-1).squeeze(-1)
+        b_loss = mx.sum(nll * cell_mask) / mx.maximum(mx.sum(cell_mask), 1.0)
+        return b_loss, blind_frac
+
+    bf = blg.astype(mx.float32)
+    bce = mx.maximum(bf, 0.0) - bf * belief_t.astype(mx.float32) + mx.log1p(mx.exp(-mx.abs(bf)))
+    cell_mask = blind_f[:, None] * mx.ones_like(bce)
+    b_loss = mx.sum(bce * cell_mask) / mx.maximum(mx.sum(cell_mask), 1.0)
+    return b_loss, blind_frac
 
 
 def _unpack_step(raw, b: int):
@@ -88,17 +152,76 @@ def _unpack_step(raw, b: int):
     return done, winner, pay_l, pay_p, spring, bombs, ep_steps
 
 
-def _eval_vs_teachers(model: MlxDouLoopNet, teachers, deals: int, max_hist: int, loops: int, seed0: int = 90000, raw_only: bool = False):
+def _select_league_assignment(
+    rng: np.random.Generator,
+    recent_pool: deque[str],
+    milestone_pool: list[str],
+    league_prob: float,
+    weak_tm_prob: float,
+) -> tuple[str, str]:
+    """Returns `(lg_mode, opp_path)` where `lg_mode` is one of `''`, `'L'`, `'P'`, `'P1'`, `'P2'`.
+
+    - `'P1'` / `'P2'` replace only ONE Peasant seat with an earlier weak snapshot (Ad-hoc coop!).
+    - `'L'` / `'P'` replace the full Landlord or Peasant side with a league snapshot.
+    """
+    if not recent_pool and not milestone_pool:
+        return "", ""
+    u = float(rng.random())
+    if u < weak_tm_prob:
+        lg_mode = "P1" if rng.random() < 0.5 else "P2"
+        # Pick strictly from the earlier half of snapshots so teammate is genuinely weaker/earlier.
+        if len(milestone_pool) >= 2:
+            early = milestone_pool[: max(1, len(milestone_pool) // 2)]
+        elif milestone_pool:
+            early = milestone_pool
+        else:
+            rlist = list(recent_pool)
+            early = rlist[: max(1, len(rlist) // 2)]
+        return lg_mode, early[int(rng.integers(0, len(early)))]
+    if u < weak_tm_prob + league_prob:
+        lg_mode = "L" if rng.random() < 0.5 else "P"
+        pick_pool = list(recent_pool) if (recent_pool and rng.random() < 0.6) else milestone_pool
+        return lg_mode, pick_pool[int(rng.integers(0, len(pick_pool)))]
+    return "", ""
+
+
+def _league_opp_mask(seat: np.ndarray, lg_mode: str) -> np.ndarray:
+    if lg_mode == "L":
+        return seat == 0
+    if lg_mode == "P":
+        return seat != 0
+    if lg_mode == "P1":
+        return seat == 1
+    if lg_mode == "P2":
+        return seat == 2
+    return np.zeros(seat.shape[0], dtype=bool)
+
+
+def _eval_vs_teachers(
+    model,
+    teachers,
+    deals: int,
+    max_hist: int,
+    loops: int,
+    seed0: int = 90000,
+    raw_only: bool = False,
+    feat_ver: int = 2,
+):
     import torch
+
+    act_dim = _core.DL3_ACT_DIM if feat_ver == 3 else _core.DL_ACT_DIM
 
     def s_act(e: _core.GameEngine) -> int:
         m = e.num_legal()
-        s_v, h_v, a_v, r_v = e.encode_douloop(max_hist)
+        if feat_ver == 3:
+            s_v, h_v, a_v, r_v = e.encode_douloop_v3(max_hist)
+        else:
+            s_v, h_v, a_v, r_v = e.encode_douloop(max_hist)
         s_arr = np.asarray(s_v, dtype=np.float32)[None, :].copy()
         h_arr = np.asarray(h_v, dtype=np.float32).reshape(1, max_hist, _core.DL_HIST_DIM)
         h_ok = np.abs(h_arr).sum(axis=2) > 0
-        a_arr = np.asarray(a_v, dtype=np.float32).reshape(1, m, _core.DL_ACT_DIM).copy()
-        if raw_only:
+        a_arr = np.asarray(a_v, dtype=np.float32).reshape(1, m, act_dim).copy()
+        if raw_only and feat_ver == 2:
             s_arr[:, 121:182] = 0.0
             a_arr[:, :, 24:32] = 0.0
         lg, _, _ = model(
@@ -157,6 +280,7 @@ def _eval_vs_teachers(model: MlxDouLoopNet, teachers, deals: int, max_hist: int,
 
 def main() -> None:
     p = argparse.ArgumentParser()
+    p.add_argument("--feat-ver", type=int, choices=(2, 3), default=2, help="Feature/encoder version: 2 (legacy 182/32) or 3 (479/80 thermometer)")
     p.add_argument("--preset", default="m3max_1m", help="d32_lite | d32_champ | d64_fast | m3max_1m | m3max_1m6")
     p.add_argument("--init-npz", default="", help="Empty = pure 0-start RL-Zero; path = warm-start actor weights")
     p.add_argument("--out-dir", default="runs/m3max_rl_zero")
@@ -167,7 +291,7 @@ def main() -> None:
     p.add_argument("--train-batch", type=int, default=512)
     p.add_argument("--ppo-epochs", type=int, default=2)
     p.add_argument("--max-hist", type=int, default=64)
-    p.add_argument("--max-actions", type=int, default=96)
+    p.add_argument("--max-actions", type=int, default=0, help="0=auto (96 for v2, 128 for v3)")
     p.add_argument("--lr", type=float, default=3e-4, help="Peak LR (recommend ~8e-5 for warm-start, 3e-4 for 0-start)")
     p.add_argument("--min-lr", type=float, default=3e-5)
     p.add_argument("--clip-eps", type=float, default=0.2)
@@ -175,12 +299,14 @@ def main() -> None:
     p.add_argument("--ent-coef-end", type=float, default=0.008)
     p.add_argument("--vf-coef", type=float, default=0.35)
     p.add_argument("--belief-coef", type=float, default=0.0, help=">0 enables training-only belief head (0=off)")
+    p.add_argument("--belief-mode", choices=("auto", "basic6", "full30"), default="auto", help="auto: full30 for v3, basic6 for v2")
     p.add_argument("--adp-w", type=float, default=0.5, help="Blend between Win (1-adp_w) and clipped ADP/2 (adp_w)")
     p.add_argument("--spring-double", action="store_true", help="Enable x2 Spring/Anti-Spring multiplier")
     p.add_argument("--critic-type", choices=("blind", "open_vgod"), default="blind", help="blind V_actor or unified open-card V_open baseline")
-    p.add_argument("--open-prob", type=float, default=0.0, help="Fraction of native open-card games (e.g. 0.20 = 50% all-open, 25% L-open, 25% P-open)")
-    p.add_argument("--raw-only", action="store_true", help="Zero out domain features (s[:,121:182] shape+oracle, a[:,:,24:32] oracle+breaks+overtake)")
-    p.add_argument("--league-prob", type=float, default=0.30, help="Fraction of iters using a snapshot opponent for 1 side")
+    p.add_argument("--open-prob", type=float, default=0.0, help="Fraction of native open-card games (0.20 = 50% all-open, 25% L-open, 25% P-open)")
+    p.add_argument("--raw-only", action="store_true", help="[v2 only] Zero out domain features")
+    p.add_argument("--league-prob", type=float, default=0.30, help="Fraction of iters using a snapshot opponent for 1 side (L or P)")
+    p.add_argument("--weak-tm-prob", type=float, default=-1.0, help="Fraction of iters replacing 1 Peasant seat with an earlier weak snapshot (-1=auto: 0.12 for v3, 0 for v2)")
     p.add_argument("--snap-every", type=int, default=20)
     p.add_argument("--save-every", type=int, default=50)
     p.add_argument("--eval-every", type=int, default=0, help="0=skip teacher eval; >0 evaluates every N iters")
@@ -190,9 +316,25 @@ def main() -> None:
     p.set_defaults(fused_msl=True)
     args = p.parse_args()
 
+    feat_ver = args.feat_ver
+    if args.raw_only and feat_ver != 2:
+        raise ValueError("--raw-only is only supported for --feat-ver 2; DouLoop v3 always uses domain features.")
+    belief_mode = ("full30" if feat_ver == 3 else "basic6") if args.belief_mode == "auto" else args.belief_mode
+    if belief_mode == "full30" and feat_ver != 3:
+        raise ValueError("--belief-mode full30 requires --feat-ver 3.")
+    max_actions = args.max_actions if args.max_actions > 0 else (128 if feat_ver == 3 else 96)
+    weak_tm_prob = args.weak_tm_prob if args.weak_tm_prob >= 0.0 else (0.12 if feat_ver == 3 else 0.0)
+    od_dim = _core.DL3_OPEN_DELTA_DIM if feat_ver == 3 else _core.DL_OPEN_DELTA_DIM
+    patch_open_mx = _patch_open_v3_mx if feat_ver == 3 else _patch_open_v2_mx
+
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    zcfg: ZeroConfig = build_zero_config(args.preset, use_belief_head=(args.belief_coef > 0.0))
+    zcfg: ZeroConfig = build_zero_config(
+        args.preset,
+        use_belief_head=(args.belief_coef > 0.0),
+        feat_ver=feat_ver,
+        belief_mode=belief_mode,
+    )
     model = DouLoopZeroNet(zcfg, use_fused_msl=args.fused_msl)
     if args.init_npz:
         model.load_actor_weights(args.init_npz)
@@ -200,7 +342,7 @@ def main() -> None:
     loops = zcfg.default_loops
 
     # Separate snapshot opponent net (single representative per iter -> zero batch fragmentation!).
-    opp_model = MlxDouLoopNet(zcfg.to_douloop_cfg(), use_fused_msl=args.fused_msl)
+    opp_model = build_actor_core(zcfg, use_fused_msl=args.fused_msl)
     opp_model.update(model.core.parameters())
     recent_pool: deque[str] = deque(maxlen=8)
     milestone_pool: list[str] = []
@@ -210,10 +352,11 @@ def main() -> None:
 
     use_open_vgod = args.critic_type == "open_vgod"
     env_open_prob = args.open_prob
-    env = _core.DouLoopEnvBatch(
+    env_cls = _core.DouLoopV3EnvBatch if feat_ver == 3 else _core.DouLoopEnvBatch
+    env = env_cls(
         batch_size=args.env_batch,
         max_hist=args.max_hist,
-        max_actions=args.max_actions,
+        max_actions=max_actions,
         allow_spring_double=args.spring_double,
         open_cards_prob=env_open_prob,
         seed=args.seed,
@@ -230,21 +373,24 @@ def main() -> None:
     opt = optim.AdamW(learning_rate=lr_sched, weight_decay=1e-4)
 
     print(
-        f"[RL-Zero] preset={args.preset} d={zcfg.d_model} H={zcfg.num_heads} "
+        f"[RL-Zero v{feat_ver}] preset={args.preset} d={zcfg.d_model} H={zcfg.num_heads} "
         f"arch={zcfg.num_prelude}+{zcfg.num_loop_blocks}x{loops}+{zcfg.num_postlude} "
         f"| Params={n_params:,} (INT8≈{n_params/1024:.0f} KB) | init={'0-start' if not args.init_npz else args.init_npz} "
-        f"| envB={args.env_batch} thr={args.threads} critic={args.critic_type} open_p={env_open_prob} belief={args.belief_coef} spring={args.spring_double} raw_only={args.raw_only} "
-        f"| MLX={mx.default_device()}",
+        f"| envB={args.env_batch} thr={args.threads} maxA={max_actions} critic={args.critic_type} open_p={env_open_prob} "
+        f"belief={args.belief_coef}({belief_mode}) lg={args.league_prob:.2f} wtm={weak_tm_prob:.2f} spring={args.spring_double} "
+        f"raw_only={args.raw_only} | MLX={mx.default_device()}",
         flush=True,
     )
 
-    # Compiled inference closures per (h_cap, m_cap) for blazing rollout speed.
-    h_caps = (16, 24, 32, 48, args.max_hist)
-    m_caps = (16, 24, 32, 48, 64, args.max_actions)
-    infer_cache: dict[tuple[bool, int, int], Any] = {}
+    # Compiled inference closures per (use_opp, hc, mc) for blazing rollout speed.
+    h_caps = _make_caps((16, 24, 32, 48), args.max_hist)
+    m_caps = _make_caps((16, 24, 32, 48, 64, 96), max_actions)
+    b = args.env_batch
+    opp_b_caps = _make_caps((128, 256, 384, 512, 768), b)
+    infer_cache: dict[tuple[bool, int, int, int], Any] = {}
 
-    def _get_infer(use_opp: bool, hc: int, mc: int):
-        key = (use_opp, hc, mc)
+    def _get_infer(use_opp: bool, bc: int, hc: int, mc: int):
+        key = (use_opp, bc, hc, mc)
         fn = infer_cache.get(key)
         if fn is not None:
             return fn
@@ -258,7 +404,6 @@ def main() -> None:
             )
             lf = lg.astype(mx.float32)
             lpr = lf - mx.logsumexp(lf, axis=-1, keepdims=True)
-            # Exact T=1.0 categorical sample via Gumbel-max trick on GPU!
             act = mx.argmax(lpr + gumbel, axis=-1)
             old_lp = mx.take_along_axis(lpr, act[:, None], axis=-1).squeeze(-1)
             return act, old_lp, mx.sigmoid(wp.astype(mx.float32)), ev.astype(mx.float32)
@@ -266,8 +411,23 @@ def main() -> None:
         infer_cache[key] = _fwd
         return _fwd
 
+    def _run_gathered_infer(use_opp: bool, idx: np.ndarray, s_np, h_sl, a_sl, r_np, hv_sl, av_sl, gumbel_np, hc: int, mc: int):
+        n = len(idx)
+        bc = _ceil_cap(n, opp_b_caps)
+        if bc == b and n == b:
+            return _get_infer(use_opp, b, hc, mc)(
+                mx.array(s_np), mx.array(h_sl), mx.array(a_sl), mx.array(r_np),
+                mx.array(hv_sl), mx.array(av_sl), mx.array(gumbel_np),
+            )
+        pidx = np.pad(idx, (0, bc - n), mode="edge")
+        out = _get_infer(use_opp, bc, hc, mc)(
+            mx.array(s_np[pidx]), mx.array(h_sl[pidx]), mx.array(a_sl[pidx]), mx.array(r_np[pidx]),
+            mx.array(hv_sl[pidx]), mx.array(av_sl[pidx]), mx.array(gumbel_np[pidx]),
+        )
+        return tuple(o[:n] for o in out)
+
     # Compiled PPO train step closures per bucket shape (ent_c passed as runtime scalar -> compile once!).
-    train_spec = BucketSpec(((24, 16), (32, 32), (48, 48), (args.max_hist, args.max_actions)))
+    train_spec = BucketSpec(((24, 16), (32, 32), (48, 48), (args.max_hist, max_actions)))
     train_state = [model.state, opt.state]
     train_cache: dict[tuple[int, int], Any] = {}
 
@@ -285,25 +445,23 @@ def main() -> None:
         pol_loss = -mx.minimum(s1, s2).mean()
         pi = mx.exp(lpr)
         ent = -mx.sum(mx.where(av, pi * lpr, 0.0), axis=-1).mean()
-        # Value loss predicts combined return R (ev_pred scaled to R range)
         vf_loss = mx.mean((ev_pred.astype(mx.float32) - ret) ** 2)
         if use_open_vgod and od_t is not None:
-            s_o, r_o = _patch_open_mx(s.astype(mx.bfloat16), r.astype(mx.bfloat16), od_t.astype(mx.bfloat16))
+            s_o, r_o = patch_open_mx(s.astype(mx.bfloat16), r.astype(mx.bfloat16), od_t.astype(mx.bfloat16))
             v_open = m.value_only(s_o, h.astype(mx.bfloat16), r_o, hv, num_loops=loops).astype(mx.float32)
             vf_loss = vf_loss + 0.5 * mx.mean((v_open - ret) ** 2)
-        # Exact binary win-probability auxiliary head target (0.0 or 1.0)
         wpf = wp_logit.astype(mx.float32)
         wp_loss = (mx.maximum(wpf, 0.0) - wpf * wpt + mx.log1p(mx.exp(-mx.abs(wpf)))).mean()
-        kl = mx.mean((old_lp - new_lp))
+        kl = mx.mean(old_lp - new_lp)
         clip_frac = mx.mean((mx.abs(ratio - 1.0) > args.clip_eps).astype(mx.float32))
         total = pol_loss + args.vf_coef * vf_loss + 0.15 * wp_loss - ent_c_mx * ent
         if m.use_belief_head and blg is not None:
-            bf = blg.astype(mx.float32)
-            b_loss = (mx.maximum(bf, 0.0) - bf * belief_t + mx.log1p(mx.exp(-mx.abs(bf)))).mean()
+            b_loss, blind_frac = _compute_belief_loss_mx(blg, belief_t, s, feat_ver, belief_mode)
             total = total + args.belief_coef * b_loss
         else:
             b_loss = mx.array(0.0, dtype=mx.float32)
-        return total, (pol_loss, vf_loss, ent, kl, clip_frac, b_loss)
+            blind_frac = mx.array(0.0, dtype=mx.float32)
+        return total, (pol_loss, vf_loss, ent, kl, clip_frac, b_loss, blind_frac)
 
     def _get_train_step(hc: int, mc: int):
         key = (hc, mc)
@@ -322,7 +480,6 @@ def main() -> None:
         return _step
 
     # Active per-slot trajectory buffers (store fp16 obs on CPU until slot terminates!)
-    b = args.env_batch
     slot_traj: list[list[tuple]] = [[] for _ in range(b)]
     rng = np.random.default_rng(args.seed + 7)
     total_games = 0
@@ -333,12 +490,9 @@ def main() -> None:
         ent_c = args.ent_coef_start + (args.ent_coef_end - args.ent_coef_start) * frac
         ent_c_mx = mx.array(ent_c, dtype=mx.float32)
 
-        # Choose single representative league opponent for this iter (zero GPU batch fragmentation!)
-        use_league = (len(recent_pool) + len(milestone_pool) > 0) and (rng.random() < args.league_prob)
-        opp_side = int(rng.integers(0, 2)) if use_league else -1  # 0=Landlord, 1=Peasant
+        lg_mode, opp_path = _select_league_assignment(rng, recent_pool, milestone_pool, args.league_prob, weak_tm_prob)
+        use_league = bool(lg_mode)
         if use_league:
-            pick_pool = list(recent_pool) if (recent_pool and rng.random() < 0.6) else milestone_pool
-            opp_path = pick_pool[int(rng.integers(0, len(pick_pool)))]
             opp_model.load_weights(opp_path)
 
         t_roll = time.time()
@@ -349,13 +503,17 @@ def main() -> None:
         roll_steps = 0
 
         while games_it < args.target_games:
-            s, h, hv, a, av, r, seat, bf, max_h, max_m = _unpack_obs(env.encode_batch(), b, args.max_hist, args.max_actions)
-            if args.raw_only:
-                # Copy-free safe mask (zeroes domain shape/oracle/break/overtake features; preserves raw counts & move descriptors!)
-                s = s.copy()
-                a = a.copy()
-                s[:, 121:182] = 0.0
-                a[:, :, 24:32] = 0.0
+            raw = env.encode_batch()
+            if feat_ver == 3:
+                s, h, hv, a, av, r, seat, bf, max_h, max_m = _unpack_obs_v3(raw, env, b, args.max_hist, max_actions, belief_mode)
+            else:
+                s, h, hv, a, av, r, seat, bf, max_h, max_m = _unpack_obs_v2(raw, b, args.max_hist, max_actions)
+                if args.raw_only:
+                    s = s.copy()
+                    a = a.copy()
+                    s[:, 121:182] = 0.0
+                    a[:, :, 24:32] = 0.0
+
             hc = _ceil_cap(max_h, h_caps)
             mc = _ceil_cap(max_m, m_caps)
             h_sl = h[:, -hc:, :]
@@ -363,53 +521,55 @@ def main() -> None:
             a_sl = a[:, :mc, :]
             av_sl = av[:, :mc]
 
-            # Gumbel(0,1) noise on CPU/GPU for exact T=1.0 categorical sampling
             u = rng.uniform(1e-6, 1.0 - 1e-6, size=(b, mc)).astype(np.float32)
-            gumbel = mx.array(-np.log(-np.log(u)))
-            s_mx = mx.array(s)
-            h_mx = mx.array(h_sl)
-            a_mx = mx.array(a_sl)
-            r_mx = mx.array(r)
-            hv_mx = mx.array(hv_sl)
-            av_mx = mx.array(av_sl)
+            gumbel_np = -np.log(-np.log(u))
+            is_opp = _league_opp_mask(seat, lg_mode) if use_league else np.zeros(b, dtype=bool)
+            opp_idx = np.nonzero(is_opp)[0]
+            learn_idx = np.nonzero(~is_opp)[0]
+            od_np = np.frombuffer(env.last_open_delta(), dtype=np.float32).reshape(b, od_dim) if use_open_vgod else None
 
-            act_mx, lp_mx, _, ev_mx = _get_infer(False, hc, mc)(s_mx, h_mx, a_mx, r_mx, hv_mx, av_mx, gumbel)
-            act_np = np.asarray(act_mx, dtype=np.int32)
-            lp_np = np.asarray(lp_mx, dtype=np.float32)
-            od_np = np.frombuffer(env.last_open_delta(), dtype=np.float32).reshape(b, _core.DL_OPEN_DELTA_DIM) if use_open_vgod else None
-            if use_open_vgod:
-                s_o_mx, r_o_mx = _patch_open_mx(s_mx, r_mx, mx.array(od_np))
-                v_open_mx = mx.stop_gradient(model.value_only(s_o_mx.astype(mx.bfloat16), h_mx.astype(mx.bfloat16), r_o_mx.astype(mx.bfloat16), hv_mx, num_loops=loops))
-                ev_np = np.asarray(v_open_mx.astype(mx.float32), dtype=np.float32)
-            else:
-                ev_np = np.asarray(ev_mx, dtype=np.float32)
+            exec_act = np.zeros(b, dtype=np.int32)
+            act_full = np.zeros(b, dtype=np.int32)
+            lp_full = np.zeros(b, dtype=np.float32)
+            ev_full = np.zeros(b, dtype=np.float32)
 
-            if use_league:
-                o_act_mx, _, _, _ = _get_infer(True, hc, mc)(s_mx, h_mx, a_mx, r_mx, hv_mx, av_mx, gumbel)
-                o_act_np = np.asarray(o_act_mx, dtype=np.int32)
-                is_opp = (seat == 0) if opp_side == 0 else (seat != 0)
-                exec_act = np.where(is_opp, o_act_np, act_np)
-            else:
-                is_opp = np.zeros(b, dtype=bool)
-                exec_act = act_np
+            if len(learn_idx) > 0:
+                act_mx, lp_mx, _, ev_mx = _run_gathered_infer(False, learn_idx, s, h_sl, a_sl, r, hv_sl, av_sl, gumbel_np, hc, mc)
+                act_l = np.asarray(act_mx, dtype=np.int32)
+                lp_l = np.asarray(lp_mx, dtype=np.float32)
+                act_full[learn_idx] = act_l
+                lp_full[learn_idx] = lp_l
+                exec_act[learn_idx] = act_l
+                if use_open_vgod:
+                    s_o_mx, r_o_mx = patch_open_mx(mx.array(s[learn_idx]), mx.array(r[learn_idx]), mx.array(od_np[learn_idx]))
+                    v_open_mx = mx.stop_gradient(
+                        model.value_only(s_o_mx.astype(mx.bfloat16), mx.array(h_sl[learn_idx]).astype(mx.bfloat16), r_o_mx.astype(mx.bfloat16), mx.array(hv_sl[learn_idx]), num_loops=loops)
+                    )
+                    ev_full[learn_idx] = np.asarray(v_open_mx.astype(mx.float32), dtype=np.float32)
+                else:
+                    ev_full[learn_idx] = np.asarray(ev_mx, dtype=np.float32)
 
-            # Record only learner's moves (compact fp16 on CPU!)
-            for i in range(b):
-                if not is_opp[i]:
-                    slot_traj[i].append((
-                        s[i].astype(np.float16).copy(),
-                        h[i].astype(np.float16).copy(),
-                        hv[i].copy(),
-                        a[i].astype(np.float16).copy(),
-                        av[i].copy(),
-                        r[i].astype(np.float16).copy(),
-                        int(act_np[i]),
-                        float(lp_np[i]),
-                        float(ev_np[i]),
-                        int(seat[i]),
-                        bf[i].astype(np.float16).copy(),
-                        od_np[i].astype(np.float16).copy() if use_open_vgod else None,
-                    ))
+            if len(opp_idx) > 0:
+                o_act_mx, _, _, _ = _run_gathered_infer(True, opp_idx, s, h_sl, a_sl, r, hv_sl, av_sl, gumbel_np, hc, mc)
+                exec_act[opp_idx] = np.asarray(o_act_mx, dtype=np.int32)
+
+            # Record only learner's moves (compact fp16 / uint8 on CPU!)
+            bf_is_u8 = belief_mode == "full30"
+            for i in learn_idx:
+                slot_traj[i].append((
+                    s[i].astype(np.float16).copy(),
+                    h[i].astype(np.float16).copy(),
+                    hv[i].copy(),
+                    a[i].astype(np.float16).copy(),
+                    av[i].copy(),
+                    r[i].astype(np.float16).copy(),
+                    int(act_full[i]),
+                    float(lp_full[i]),
+                    float(ev_full[i]),
+                    int(seat[i]),
+                    bf[i].copy() if bf_is_u8 else bf[i].astype(np.float16).copy(),
+                    od_np[i].astype(np.float16).copy() if use_open_vgod else None,
+                ))
 
             done, winner, pay_l, pay_p, spring, bombs, _ = _unpack_step(env.step_batch(exec_act.tolist()), b)
             roll_steps += 1
@@ -452,7 +612,6 @@ def main() -> None:
         if n_pos < 64:
             continue
 
-        # Convert collected trajectories -> numpy arrays -> role-centered standardized advantages
         s_np = np.stack(fin_s, axis=0)
         h_np = np.stack(fin_h, axis=0)
         hv_np = np.stack(fin_hv, axis=0)
@@ -465,11 +624,10 @@ def main() -> None:
         win_np = np.asarray(fin_win, dtype=np.float32)
         val_np = np.asarray(fin_val, dtype=np.float32)
         seat_np = np.asarray(fin_seat, dtype=np.int8)
-        bf_np = np.stack(fin_bf, axis=0).astype(np.float32)
+        bf_np = np.stack(fin_bf, axis=0) if belief_mode == "full30" else np.stack(fin_bf, axis=0).astype(np.float32)
         od_all_np = np.stack(fin_od, axis=0) if use_open_vgod else None
 
         adv_np = ret_np - val_np
-        # Per-role centering & standardization (prevents L/P variance asymmetry!)
         for is_l in (True, False):
             mask = (seat_np == 0) if is_l else (seat_np != 0)
             if mask.sum() >= 8:
@@ -482,7 +640,7 @@ def main() -> None:
             np.stack([hv_np.sum(axis=1), av_np.sum(axis=1)], axis=1),
             train_spec,
         )
-        pl_s = vf_s = ent_s = kl_s = cf_s = bf_s = 0.0
+        pl_s = vf_s = ent_s = kl_s = cf_s = bf_s = bl_s = 0.0
         n_steps = 0
         for _ep in range(args.ppo_epochs):
             for _bid, (hc, mc), bi_np in iter_bucket_batches(rel_lists, train_spec, args.train_batch, rng, drop_last=False):
@@ -502,7 +660,7 @@ def main() -> None:
                     mx.array(win_np[bi_np]),
                     mx.array(adv_np[bi_np]),
                     mx.array(bf_np[bi_np]),
-                    mx.array(od_all_np[bi_np]) if use_open_vgod else mx.zeros((len(bi_np), _core.DL_OPEN_DELTA_DIM), dtype=mx.float16),
+                    mx.array(od_all_np[bi_np]) if use_open_vgod else mx.zeros((len(bi_np), od_dim), dtype=mx.float16),
                     ent_c_mx,
                 )
                 mx.eval(train_state, aux)
@@ -512,14 +670,15 @@ def main() -> None:
                 kl_s += float(aux[3].item())
                 cf_s += float(aux[4].item())
                 bf_s += float(aux[5].item())
+                bl_s += float(aux[6].item())
                 n_steps += 1
         dt_tr = time.time() - t_tr
         g_per_h = total_games / max(1e-6, time.time() - t_global) * 3600.0
         it_gh = games_it / max(1e-6, dt_roll + dt_tr) * 3600.0
 
         if it == 1 or it % 5 == 0 or it == args.iters:
-            b_str = f" bel={bf_s/max(1,n_steps):.3f}" if zcfg.use_belief_head else ""
-            lg_str = f" lg={'L' if opp_side==0 else 'P'}" if use_league else ""
+            b_str = f" bel={bf_s/max(1,n_steps):.3f}({100*bl_s/max(1,n_steps):.0f}%bl)" if zcfg.use_belief_head else ""
+            lg_str = f" lg={lg_mode}" if use_league else ""
             print(
                 f"[RL0 {it:04d}/{args.iters}] roll={dt_roll:.2f}s ({games_it}g/{n_pos}p/{roll_steps}st, L={100*l_wins/games_it:.1f}%, sp={spring_cnt}, bm={bomb_sum/games_it:.2f}{lg_str}) "
                 f"| tr={dt_tr:.2f}s ({n_steps}st) | pol={pl_s/max(1,n_steps):+.4f} vf={vf_s/max(1,n_steps):.4f} "
@@ -539,11 +698,13 @@ def main() -> None:
             if it % args.save_every == 0:
                 model.save_actor_weights(str(out_dir / f"ckpt_{it:04d}.npz"))
         if teachers is not None and (it % args.eval_every == 0 or it == args.iters):
-            awp, aadp, det = _eval_vs_teachers(model.core, teachers, args.eval_deals, args.max_hist, loops, raw_only=args.raw_only)
+            awp, aadp, det = _eval_vs_teachers(
+                model.core, teachers, args.eval_deals, args.max_hist, loops, raw_only=args.raw_only, feat_ver=feat_ver
+            )
             print(f"  --> [Eval {args.eval_deals*2}g/opp] AVG={100*awp:.2f}% ({aadp:+.3f}) | {det}", flush=True)
         mx.clear_cache()
 
-    print(f"\n[RL-Zero] Finished {args.iters} iters, {total_games:,} games in {(time.time()-t_global)/60:.1f}m.", flush=True)
+    print(f"\n[RL-Zero v{feat_ver}] Finished {args.iters} iters, {total_games:,} games in {(time.time()-t_global)/60:.1f}m.", flush=True)
 
 
 if __name__ == "__main__":
