@@ -7,8 +7,8 @@ use pyo3::prelude::*;
 
 use crate::cards::{CardSet, RANKS};
 use crate::game::{
-    encode_douloop_obs, encode_douzero_obs, encode_pdc_actions, encode_pdc_state, Game,
-    RulesConfig, DL_ACT_DIM, DL_HIST_DIM, DL_RULE_DIM, DL_STATIC_FEATS, DZ_Z_IN, DZ_Z_STEPS,
+    encode_douloop_obs, encode_douzero_obs, encode_god_state, encode_pdc_actions, encode_pdc_state, Game,
+    RulesConfig, DL_ACT_DIM, DL_GOD_STATIC_DIM, DL_HIST_DIM, DL_RULE_DIM, DL_STATIC_FEATS, DZ_Z_IN, DZ_Z_STEPS,
     PDC_ACTION_SIZE, PDC_EXTRA_SIZE, PDC_LSTM_IN, PDC_LSTM_STEPS, PDC_NODE_SIZE,
 };
 use crate::moves::detect_move;
@@ -180,6 +180,11 @@ impl PyGameEngine {
     fn encode_douloop(&self, max_hist: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
         encode_douloop_obs(&self.inner, &self.cached_legal, max_hist)
     }
+
+    /// Privileged full-info God Critic state (TRAINING ONLY — NEVER passed to Actor!)
+    fn encode_god(&self) -> Vec<f32> {
+        encode_god_state(&self.inner)
+    }
 }
 
 #[pyfunction]
@@ -209,6 +214,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("DL_HIST_DIM", DL_HIST_DIM)?;
     m.add("DL_ACT_DIM", DL_ACT_DIM)?;
     m.add("DL_RULE_DIM", DL_RULE_DIM)?;
+    m.add("DL_GOD_STATIC_DIM", DL_GOD_STATIC_DIM)?;
     m.add_class::<PyRulesConfig>()?;
     m.add_class::<PyGameEngine>()?;
     m.add_function(wrap_pyfunction!(detect_move_type, m)?)?;
@@ -293,6 +299,12 @@ mod tests {
         assert_eq!(p1, p2);
         assert_eq!(seq1, seq2);
         assert_ne!(ex1, ex2);
+
+        // Privileged God Critic state MUST distinguish swapped hidden hands while Actor stays blind!
+        let god1 = encode_god_state(&g1);
+        let god2 = encode_god_state(&g2);
+        assert_eq!(god1.len(), DL_GOD_STATIC_DIM);
+        assert_ne!(god1, god2);
     }
 
     #[test]

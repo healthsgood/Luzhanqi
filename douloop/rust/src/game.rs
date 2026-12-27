@@ -32,6 +32,11 @@ pub const DL_MAX_HIST: usize = 120;
 pub const DL_HIST_DIM: usize = 4 + 1 + RANKS + 4; // 24 per event
 pub const DL_ACT_DIM: usize = RANKS + 17; // 32 per candidate action
 pub const DL_RULE_DIM: usize = 12;
+// Privileged CTDE God Critic static state (TRAINING ONLY - never passed to Actor!)
+// Layout: [self(15), next(15), prev(15), played(15), bottom(15), role(3), total(3), min_steps(3),
+//          bombs(3), rocket(3), max_rank(3), danger(3), last_rel(3), global_bombs(1), spring(2),
+//          open(2), active_4p(1), reserved(7)] = 112
+pub const DL_GOD_STATIC_DIM: usize = 112;
 
 #[derive(Clone, Debug)]
 pub struct RulesConfig {
@@ -659,4 +664,65 @@ pub fn encode_douloop_obs(
 
     let r_vec = g.rules.to_vec().to_vec();
     (s_vec, h_vec, a_vec, r_vec)
+}
+
+/// Privileged full-information state for the M2 CTDE God Critic (TRAINING ONLY — NEVER passed to Actor!).
+pub fn encode_god_state(g: &Game) -> Vec<f32> {
+    let seat = g.turn;
+    let nxt = g.next_seat();
+    let prev = g.prev_seat();
+    let seats = [seat, nxt, prev];
+    let mut out = vec![0.0f32; DL_GOD_STATIC_DIM];
+
+    let write_norm = |dst: &mut [f32], off: usize, cs: &CardSet, denom: f32| {
+        for r in 0..RANKS {
+            dst[off + r] = (cs.c[r] as f32) / denom;
+        }
+    };
+    let played_all = g.played[0].add_set(&g.played[1]).add_set(&g.played[2]);
+    write_norm(&mut out, 0, &g.hand[seat], 8.0);
+    write_norm(&mut out, RANKS, &g.hand[nxt], 8.0);
+    write_norm(&mut out, 2 * RANKS, &g.hand[prev], 8.0);
+    write_norm(&mut out, 3 * RANKS, &played_all, 8.0);
+    write_norm(&mut out, 4 * RANKS, &g.bottom, 8.0);
+
+    let mut off = 5 * RANKS; // 75
+    // role one-hot [landlord, down, up]
+    out[off + seat] = 1.0;
+    off += 3; // 78
+    // per-seat totals, exact min_steps, bombs, rocket, max_rank, danger(<=2 cards), last_player
+    for (k, &s) in seats.iter().enumerate() {
+        let h = &g.hand[s];
+        out[off + k] = (h.total() as f32) / 20.0;
+        out[off + 3 + k] = (min_steps(h) as f32) / 20.0;
+        let mut bombs = 0.0f32;
+        let mut max_r = 0.0f32;
+        for r in 0..RANKS {
+            if h.c[r] > 0 {
+                max_r = (r as f32 + 1.0) / (RANKS as f32);
+            }
+            if r < NORMAL_RANKS && h.c[r] >= 4 {
+                bombs += 1.0;
+            }
+        }
+        out[off + 6 + k] = bombs / 4.0;
+        out[off + 9 + k] = if h.c[13] > 0 && h.c[14] > 0 { 1.0 } else { 0.0 };
+        out[off + 12 + k] = max_r;
+        out[off + 15 + k] = if h.total() <= 2 { 1.0 } else { 0.0 };
+        out[off + 18 + k] = if g.last_player == s { 1.0 } else { 0.0 };
+    }
+    off += 21; // 99
+    out[off] = (g.bomb_count as f32) / 6.0; // 99
+    // spring potential flags
+    out[off + 1] = if g.played[SEAT_DOWN].is_empty() && g.played[SEAT_UP].is_empty() { 1.0 } else { 0.0 };
+    out[off + 2] = if g.played[SEAT_LANDLORD].total() <= g.seq_seat.iter().filter(|&&x| x == 0).count() {
+        1.0
+    } else {
+        0.0
+    };
+    out[off + 3] = if g.open_mask[nxt] { 1.0 } else { 0.0 };
+    out[off + 4] = if g.open_mask[prev] { 1.0 } else { 0.0 };
+    out[off + 5] = if g.rules.num_players_4p { 1.0 } else { 0.0 };
+    // Remaining 7 slots reserved for 4P / bidding phase metadata (stay 0.0 in 3P)
+    out
 }
