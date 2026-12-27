@@ -308,9 +308,20 @@ def main() -> None:
     args = p.parse_args()
 
     t0 = time.time()
-    z = np.load(args.cache)
-    data = {k: z[k] for k in z.files}
-    print(f"[Cache] Loaded {args.cache}: {data['s'].shape[0]:,} states in {time.time()-t0:.1f}s (MLX {mx.default_device()})", flush=True)
+    cache_paths = [s.strip() for s in args.cache.split(",") if s.strip()]
+    if len(cache_paths) == 1:
+        z = np.load(cache_paths[0])
+        data = {k: z[k] for k in z.files}
+    else:
+        parts = []
+        for cp in cache_paths:
+            z = np.load(cp)
+            parts.append({k: z[k] for k in z.files})
+            print(f"[Cache] Loaded part {cp}: {parts[-1]['s'].shape[0]:,} states", flush=True)
+        keys = parts[0].keys()
+        data = {k: np.concatenate([pt[k] for pt in parts], axis=0) for k in keys}
+        del parts
+    print(f"[Cache] Ready ({len(cache_paths)} file(s)): {data['s'].shape[0]:,} states in {time.time()-t0:.1f}s (MLX {mx.default_device()})", flush=True)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

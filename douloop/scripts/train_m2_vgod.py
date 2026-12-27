@@ -306,6 +306,7 @@ def main() -> None:
     p.add_argument("--loops", type=int, default=3)
     p.add_argument("--max-hist", type=int, default=64)
     p.add_argument("--max-act", type=int, default=96)
+    p.add_argument("--critic-type", choices=["vgod", "blind"], default="vgod", help="Single-variable ablation: full-info V_god vs blind V_actor")
     p.add_argument("--critic-warmup", type=int, default=20)
     p.add_argument("--iters", type=int, default=40)
     p.add_argument("--games-per-iter", type=int, default=192)
@@ -341,17 +342,21 @@ def main() -> None:
     ref_actor = MlxDouLoopNet(cfg, use_fused_msl=True)
     ref_actor.load_weights(args.init_ckpt)
 
-    c_cfg = GodCriticConfig(
-        god_static_dim=_core.DL_GOD_STATIC_DIM,
-        hist_dim=_core.DL_HIST_DIM,
-        act_dim=_core.DL_ACT_DIM,
-        rule_dim=_core.DL_RULE_DIM,
-        max_hist=args.max_hist,
-        d_model=max(64, args.d_model),
-        num_heads=4,
-    )
-    critic = MlxGodValueCritic(c_cfg, use_fused_msl=True)
-    opt_critic = optim.AdamW(learning_rate=args.lr_critic, weight_decay=1e-4)
+    use_vgod = args.critic_type == "vgod"
+    critic: MlxGodValueCritic | None = None
+    opt_critic: optim.AdamW | None = None
+    if use_vgod:
+        c_cfg = GodCriticConfig(
+            god_static_dim=_core.DL_GOD_STATIC_DIM,
+            hist_dim=_core.DL_HIST_DIM,
+            act_dim=_core.DL_ACT_DIM,
+            rule_dim=_core.DL_RULE_DIM,
+            max_hist=args.max_hist,
+            d_model=max(64, args.d_model),
+            num_heads=4,
+        )
+        critic = MlxGodValueCritic(c_cfg, use_fused_msl=True)
+        opt_critic = optim.AdamW(learning_rate=args.lr_critic, weight_decay=1e-4)
 
     est_steps = max(8, math.ceil((args.games_per_iter * 26) / max(1, args.batch_size)))
     lr_sched = optim.cosine_decay(args.lr_actor, max(1, args.iters * est_steps), end=args.lr_actor * 0.2)
@@ -361,10 +366,10 @@ def main() -> None:
     spec = BucketSpec(((24, 16), (32, 32), (48, 48), (64, 96)))
     n_p = sum(int(np.prod(v.shape)) for _, v in tree_flatten(actor.parameters()))
     print(
-        f"[M2.2/M2.3 V_god + Sharp Mix] init={args.init_ckpt} | Actor={n_p:,} | "
-        f"warmup={args.critic_warmup} iters={args.iters} games/it={args.games_per_iter} "
+        f"[M2 Ablation critic={args.critic_type}] init={args.init_ckpt} | Actor={n_p:,} | "
+        f"warmup={args.critic_warmup if use_vgod else 0} iters={args.iters} games/it={args.games_per_iter} "
         f"t_frac={args.teacher_frac} pdc={args.pdc_share} l_wt={args.landlord_weight} "
-        f"lr={args.lr_actor:.1e} kl={args.kl_coef} ent={args.ent_coef}",
+        f"lr={args.lr_actor:.1e} kl={args.kl_coef} ent={args.ent_coef} seed={args.seed}",
         flush=True,
     )
 
@@ -410,13 +415,14 @@ def main() -> None:
 
     t0_all = time.time()
     # Stage 1: Fast pure self-play V_god warmup (NO CrossActionBlock -> super fast!)
-    if args.critic_warmup > 0:
+    if critic is not None and opt_critic is not None and args.critic_warmup > 0:
         print(f"[V_god Warmup] {args.critic_warmup} iters x {args.games_per_iter} pure self-play games...", flush=True)
+        w_rng = np.random.default_rng(args.seed + 777)
         for wit in range(1, args.critic_warmup + 1):
             t_w = time.time()
             wb, _ = _rollout_mixed(
                 actor, teachers, args.games_per_iter, 0.0, args.max_hist, args.max_act,
-                args.loops, seed0=args.seed + 500_000 + wit * 1000, rng=rng, temperature=1.0,
+                args.loops, seed0=args.seed + 500_000 + wit * 1000, rng=w_rng, temperature=1.0,
             )
             w_ev = _symlog_np(wb["ev"]).astype(np.float32)
             w_bl = build_bucket_index_lists(np.stack([wb["hv"].sum(axis=1), wb["av"].sum(axis=1)], axis=1), spec)
@@ -454,38 +460,56 @@ def main() -> None:
         ret_scalar = 0.6 * (2.0 * batch["wp"] - 1.0) + 0.4 * np.tanh(ev_sym / 1.5)
         blists = build_bucket_index_lists(np.stack([batch["hv"].sum(axis=1), batch["av"].sum(axis=1)], axis=1), spec)
 
-        # Compute unbiased V_god(s_full) baseline BEFORE updating critic on this batch!
+        # Compute baseline BEFORE updating critic/actor on this batch (exact paired RNG for fair ablation).
         v_pred = np.zeros(n, dtype=np.float32)
-        for _bi_id, (hc, _mc), idxs in iter_bucket_batches(blists, spec, 512, np.random.default_rng(it), drop_last=False):
-            vw, ve = critic(
-                mx.array(batch["god"][idxs]).astype(mx.bfloat16),
-                mx.array(batch["h"][idxs, -hc:, :]).astype(mx.bfloat16),
-                mx.array(batch["r"][idxs]).astype(mx.bfloat16),
-                mx.array(batch["hv"][idxs, -hc:]),
-            )
-            wp_p = np.asarray(mx.sigmoid(vw.astype(mx.float32)))
-            ev_p = np.asarray(ve.astype(mx.float32))
-            v_pred[idxs] = 0.6 * (2.0 * wp_p - 1.0) + 0.4 * np.tanh(ev_p / 1.5)
+        if critic is not None:
+            for _bi_id, (hc, _mc), idxs in iter_bucket_batches(blists, spec, 512, np.random.default_rng(it), drop_last=False):
+                vw, ve = critic(
+                    mx.array(batch["god"][idxs]).astype(mx.bfloat16),
+                    mx.array(batch["h"][idxs, -hc:, :]).astype(mx.bfloat16),
+                    mx.array(batch["r"][idxs]).astype(mx.bfloat16),
+                    mx.array(batch["hv"][idxs, -hc:]),
+                )
+                wp_p = np.asarray(mx.sigmoid(vw.astype(mx.float32)))
+                ev_p = np.asarray(ve.astype(mx.float32))
+                v_pred[idxs] = 0.6 * (2.0 * wp_p - 1.0) + 0.4 * np.tanh(ev_p / 1.5)
+        else:
+            for _bi_id, (hc, mc), idxs in iter_bucket_batches(blists, spec, 512, np.random.default_rng(it), drop_last=False):
+                _, vw, ve = actor(
+                    mx.array(batch["s"][idxs]).astype(mx.bfloat16),
+                    mx.array(batch["h"][idxs, -hc:, :]).astype(mx.bfloat16),
+                    mx.array(batch["a"][idxs, :mc, :]).astype(mx.bfloat16),
+                    mx.array(batch["r"][idxs]).astype(mx.bfloat16),
+                    mx.array(batch["hv"][idxs, -hc:]),
+                    mx.array(batch["av"][idxs, :mc]),
+                    num_loops=args.loops,
+                )
+                wp_p = np.asarray(mx.sigmoid(vw.astype(mx.float32)))
+                ev_p = np.asarray(ve.astype(mx.float32))
+                v_pred[idxs] = 0.6 * (2.0 * wp_p - 1.0) + 0.4 * np.tanh(ev_p / 1.5)
 
-        adv = ret_scalar - v_pred
-        adv = np.clip((adv - adv.mean()) / (adv.std() + 1e-6), -3.0, 3.0).astype(np.float32)
+        raw_adv = ret_scalar - v_pred
+        base_mse = float(np.mean(raw_adv ** 2))
+        raw_std = float(np.std(raw_adv))
+        adv = np.clip((raw_adv - raw_adv.mean()) / (raw_std + 1e-6), -3.0, 3.0).astype(np.float32)
 
-        # Update V_god critic
+        # Update V_god critic (only in vgod mode)
         c_acc = 0.0
         c_st = 0
-        for _bi_id, (hc, _mc), idxs in iter_bucket_batches(blists, spec, args.batch_size, rng, drop_last=False):
-            if len(idxs) < 16:
-                continue
-            (cl, _), grads = nn.value_and_grad(critic, _critic_loss)(
-                critic, mx.array(batch["god"][idxs]), mx.array(batch["h"][idxs, -hc:, :]),
-                mx.array(batch["hv"][idxs, -hc:]), mx.array(batch["r"][idxs]),
-                mx.array(batch["wp"][idxs]), mx.array(ev_sym[idxs]),
-            )
-            grads, _ = optim.clip_grad_norm(grads, 1.0)
-            opt_critic.update(critic, grads)
-            mx.eval(critic.state, opt_critic.state, cl)
-            c_acc += float(cl.item())
-            c_st += 1
+        if critic is not None and opt_critic is not None:
+            for _bi_id, (hc, _mc), idxs in iter_bucket_batches(blists, spec, args.batch_size, rng, drop_last=False):
+                if len(idxs) < 16:
+                    continue
+                (cl, _), grads = nn.value_and_grad(critic, _critic_loss)(
+                    critic, mx.array(batch["god"][idxs]), mx.array(batch["h"][idxs, -hc:, :]),
+                    mx.array(batch["hv"][idxs, -hc:]), mx.array(batch["r"][idxs]),
+                    mx.array(batch["wp"][idxs]), mx.array(ev_sym[idxs]),
+                )
+                grads, _ = optim.clip_grad_norm(grads, 1.0)
+                opt_critic.update(critic, grads)
+                mx.eval(critic.state, opt_critic.state, cl)
+                c_acc += float(cl.item())
+                c_st += 1
 
         # Update Actor (strictly blind!)
         pg_s = kl_s = en_s = 0.0
@@ -523,7 +547,7 @@ def main() -> None:
             dz_s = f"{100*rs['dz_wp']:.1f}%" if rs["dz_wp"] >= 0 else "-"
             print(
                 f"  [It {it:03d}/{args.iters}] roll={t_roll:.1f}s ({int(rs['n_pos'])} pos, pdc={pdc_s}, dz={dz_s}, ot={100*rs['overtake_rate']:.1f}%) | "
-                f"pg={pg_s/max(1,a_st):+.4f} kl={kl_s/max(1,a_st):.4f} ent={en_s/max(1,a_st):.3f} v={c_acc/max(1,c_st):.4f} ({time.time()-t_it:.1f}s)",
+                f"bmse={base_mse:.4f} astd={raw_std:.3f} pg={pg_s/max(1,a_st):+.4f} kl={kl_s/max(1,a_st):.4f} ent={en_s/max(1,a_st):.3f} v={c_acc/max(1,c_st):.4f} ({time.time()-t_it:.1f}s)",
                 flush=True,
             )
 
