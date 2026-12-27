@@ -666,6 +666,204 @@ pub fn encode_douloop_obs(
     (s_vec, h_vec, a_vec, r_vec)
 }
 
+/// Zero-allocation slice writer for DouLoopEnvBatch (bitwise identical to `encode_douloop_obs`).
+/// Writes right-aligned history into `h_out[h_cap * DL_HIST_DIM]`, `hv_out[h_cap]`,
+/// and up to `m_cap` actions indexed by `cand_ids` into `a_out[m_cap * DL_ACT_DIM]`, `av_out[m_cap]`.
+/// Returns `(actual_h_len, actual_m_len)`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_douloop_obs_into(
+    g: &Game,
+    legal: &[CardSet],
+    cand_ids: &[usize],
+    h_cap: usize,
+    m_cap: usize,
+    s_out: &mut [f32],
+    h_out: &mut [f32],
+    hv_out: &mut [u8],
+    a_out: &mut [f32],
+    av_out: &mut [u8],
+    r_out: &mut [f32],
+) -> (usize, usize) {
+    let seat = g.turn;
+    let nxt = g.next_seat();
+    let prev = g.prev_seat();
+
+    s_out[..DL_STATIC_FEATS].fill(0.0);
+    let others = g.hand[prev].add_set(&g.hand[nxt]);
+    let played_all = g.played[0].add_set(&g.played[1]).add_set(&g.played[2]);
+    let write_norm = |dst: &mut [f32], off: usize, cs: &CardSet, denom: f32| {
+        for r in 0..RANKS {
+            dst[off + r] = (cs.c[r] as f32) / denom;
+        }
+    };
+    write_norm(s_out, 0, &g.hand[seat], 8.0);
+    write_norm(s_out, RANKS, &others, 8.0);
+    write_norm(s_out, 2 * RANKS, &g.bottom, 8.0);
+    if g.open_mask[nxt] {
+        write_norm(s_out, 3 * RANKS, &g.hand[nxt], 8.0);
+    }
+    if g.open_mask[prev] {
+        write_norm(s_out, 5 * RANKS, &g.hand[prev], 8.0);
+    }
+    write_norm(s_out, 6 * RANKS, &played_all, 8.0);
+
+    {
+        let sc = &mut s_out[7 * RANKS..];
+        sc[0] = (g.hand[seat].total() as f32) / 20.0;
+        sc[1] = (g.hand[nxt].total() as f32) / 20.0;
+        sc[2] = 0.0;
+        sc[3] = (g.hand[prev].total() as f32) / 20.0;
+        sc[4] = 1.0;
+        sc[5] = 1.0;
+        sc[6] = if g.rules.num_players_4p { 1.0 } else { 0.0 };
+        sc[7] = 1.0;
+        sc[8 + seat] = 1.0;
+        sc[11] = if g.last_player == seat { 1.0 } else { 0.0 };
+        sc[12] = (g.bomb_count as f32) / 6.0;
+        sc[13] = if g.open_mask[nxt] { 1.0 } else { 0.0 };
+        sc[14] = if g.open_mask[prev] { 1.0 } else { 0.0 };
+        sc[15] = if g.hand[nxt].total() <= 2 || g.hand[prev].total() <= 2 { 1.0 } else { 0.0 };
+    }
+
+    let own = &g.hand[seat];
+    let shape_off = 7 * RANKS + 16;
+    for r in 0..RANKS {
+        let c = own.c[r];
+        if c >= 2 {
+            s_out[shape_off + r] = 1.0;
+        }
+        if c >= 3 {
+            s_out[shape_off + RANKS + r] = 1.0;
+        }
+        if r < NORMAL_RANKS && c >= 4 {
+            s_out[shape_off + 2 * RANKS + r] = 1.0;
+        }
+        if r < NORMAL_RANKS && in_chain(&own.c, r, MIN_STRAIGHT, 1) {
+            s_out[shape_off + 3 * RANKS + r] = 1.0;
+        }
+    }
+    let own_min_steps = min_steps(own);
+    s_out[shape_off + 4 * RANKS] = (own_min_steps as f32) / 20.0;
+
+    let h_used = h_cap.min(DL_MAX_HIST);
+    let hlen = g.seq.len().min(h_used);
+    h_out[..h_cap * DL_HIST_DIM].fill(0.0);
+    hv_out[..h_cap].fill(0);
+    for i in 0..hlen {
+        let idx = g.seq.len() - hlen + i;
+        let mv = &g.seq[idx];
+        let act_seat = g.seq_seat[idx] as usize;
+        let rel = if act_seat == seat {
+            0
+        } else if act_seat == nxt {
+            1
+        } else {
+            3
+        };
+        let slot = h_cap - hlen + i;
+        hv_out[slot] = 1;
+        let row = &mut h_out[slot * DL_HIST_DIM..(slot + 1) * DL_HIST_DIM];
+        row[rel] = 1.0;
+        row[4] = 1.0;
+        for r in 0..RANKS {
+            row[5 + r] = (mv.c[r] as f32) / 8.0;
+        }
+        let info = detect_move(mv);
+        row[20] = (info.kind as u8 as f32) / 15.0;
+        row[21] = if info.rank >= 0 { (info.rank as f32) / 14.0 } else { 0.0 };
+        row[22] = (info.len as f32) / 12.0;
+        row[23] = 1.0;
+    }
+
+    let own_total = (g.hand[seat].total().max(1)) as f32;
+    let is_peasant = seat != SEAT_LANDLORD;
+    let teammate = if seat == SEAT_UP { SEAT_DOWN } else { SEAT_UP };
+    let overtaking_teammate = is_peasant && g.last_player == teammate;
+    let m = cand_ids.len().min(m_cap);
+    a_out[..m_cap * DL_ACT_DIM].fill(0.0);
+    av_out[..m_cap].fill(0);
+    for (j, &li) in cand_ids[..m].iter().enumerate() {
+        let mv = &legal[li];
+        let info = detect_move(mv);
+        av_out[j] = 1;
+        let row = &mut a_out[j * DL_ACT_DIM..(j + 1) * DL_ACT_DIM];
+        for r in 0..RANKS {
+            row[r] = (mv.c[r] as f32) / 8.0;
+        }
+        let is_bomb = info.kind == MoveType::Bomb || info.kind == MoveType::Rocket;
+        row[15] = (info.kind as u8 as f32) / 15.0;
+        row[16] = if info.rank >= 0 { (info.rank as f32) / 14.0 } else { 0.0 };
+        row[17] = (info.len as f32) / 12.0;
+        row[18] = (mv.total() as f32) / 20.0;
+        row[19] = if info.kind == MoveType::Pass { 1.0 } else { 0.0 };
+        row[20] = if is_bomb { 1.0 } else { 0.0 };
+        row[21] = if is_largest(&info) { 1.0 } else { 0.0 };
+        let mut after = g.hand[seat];
+        after.sub(mv);
+        row[22] = (after.total() as f32) / 20.0;
+        row[23] = if after.is_empty() { 1.0 } else { 0.0 };
+        let after_steps = min_steps(&after);
+        row[24] = (after_steps as f32) / 20.0;
+        row[25] = ((own_min_steps - after_steps) as f32) / 5.0;
+        let mut breaks_bomb = false;
+        let mut breaks_trio = false;
+        let mut breaks_pair = false;
+        if info.kind != MoveType::Pass && !is_bomb {
+            for r in 0..RANKS {
+                if mv.c[r] == 0 {
+                    continue;
+                }
+                if (r < NORMAL_RANKS && own.c[r] >= 4 && mv.c[r] < 4)
+                    || (r >= 13 && own.c[13] > 0 && own.c[14] > 0)
+                {
+                    breaks_bomb = true;
+                }
+                if own.c[r] == 3 && mv.c[r] < 3 {
+                    breaks_trio = true;
+                }
+                if own.c[r] == 2 && mv.c[r] == 1 {
+                    breaks_pair = true;
+                }
+            }
+        }
+        row[26] = if breaks_bomb { 1.0 } else { 0.0 };
+        row[27] = if breaks_trio { 1.0 } else { 0.0 };
+        row[28] = if breaks_pair { 1.0 } else { 0.0 };
+        row[29] = if after_steps <= 1 && !after.is_empty() { 1.0 } else { 0.0 };
+        row[30] = (mv.total() as f32) / own_total;
+        row[31] = if overtaking_teammate && info.kind != MoveType::Pass { 1.0 } else { 0.0 };
+    }
+
+    r_out[..DL_RULE_DIM].copy_from_slice(&g.rules.to_vec());
+    (hlen, m)
+}
+
+/// Training-only auxiliary belief targets (NEVER fed into Actor inputs!):
+/// `[next_has_joker, prev_has_joker, next_has_2, prev_has_2, next_has_bomb_or_rocket, prev_has_bomb_or_rocket]`.
+pub fn encode_belief_targets_into(g: &Game, out: &mut [f32]) {
+    let nxt = g.next_seat();
+    let prev = g.prev_seat();
+    let has_joker = |s: usize| if g.hand[s].c[13] > 0 || g.hand[s].c[14] > 0 { 1.0 } else { 0.0 };
+    let has_2 = |s: usize| if g.hand[s].c[12] > 0 { 1.0 } else { 0.0 };
+    let has_bomb = |s: usize| {
+        if g.hand[s].c[13] > 0 && g.hand[s].c[14] > 0 {
+            return 1.0;
+        }
+        for r in 0..NORMAL_RANKS {
+            if g.hand[s].c[r] >= 4 {
+                return 1.0;
+            }
+        }
+        0.0
+    };
+    out[0] = has_joker(nxt);
+    out[1] = has_joker(prev);
+    out[2] = has_2(nxt);
+    out[3] = has_2(prev);
+    out[4] = has_bomb(nxt);
+    out[5] = has_bomb(prev);
+}
+
 /// Privileged full-information state for the M2 CTDE God Critic (TRAINING ONLY — NEVER passed to Actor!).
 pub fn encode_god_state(g: &Game) -> Vec<f32> {
     let seat = g.turn;

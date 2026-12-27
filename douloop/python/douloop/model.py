@@ -200,8 +200,7 @@ class DouLoopNet(nn.Module):
         self.semantic_tokens = bool(cfg.semantic_tokens)
         self.act_loops = max(1, int(cfg.act_loops))
         self.n_state_tok = 5 if self.semantic_tokens else 1
-        ffn_h = int(round(d * cfg.ffn_mult / 16) * 16)
-        ffn_h = max(32, ffn_h)
+        ffn_h = max(8, int(round(d * cfg.ffn_mult / 8) * 8))
 
         cond_in_dim = cfg.rule_dim + (3 if cfg.role_in_adaln else 0)
         self.rule_enc = nn.Sequential(

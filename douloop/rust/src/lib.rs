@@ -1,9 +1,12 @@
+mod batch;
 mod cards;
 mod game;
 mod moves;
 mod oracle;
 
 use pyo3::prelude::*;
+
+use crate::batch::{PyDouLoopEnvBatch, DL_BELIEF_DIM, DL_OPEN_DELTA_DIM};
 
 use crate::cards::{CardSet, RANKS};
 use crate::game::{
@@ -185,6 +188,68 @@ impl PyGameEngine {
     fn encode_god(&self) -> Vec<f32> {
         encode_god_state(&self.inner)
     }
+
+    /// Deep-clone the engine at the exact current game state.
+    fn clone_engine(&self) -> Self {
+        self.clone()
+    }
+
+    /// Zero-cheating determinization: keeps acting hand, history, public bottom-card
+    /// constraints, and opponent/teammate card counts exact, while uniformly reshuffling
+    /// all genuinely hidden cards between the other two seats.
+    fn determinize_others(&self, seed: u64) -> Self {
+        use crate::cards::Rng;
+        let g = &self.inner;
+        let mut out = self.clone();
+        let me = g.turn % 3;
+        let o1 = (me + 1) % 3;
+        let o2 = (me + 2) % 3;
+        let n1 = g.hand[o1].total() as usize;
+        let n2 = g.hand[o2].total() as usize;
+
+        // Public bottom-card lower bound for Landlord (seat 0) when a Peasant acts.
+        let mut h1 = CardSet::empty();
+        let mut h2 = CardSet::empty();
+        let mut pool: Vec<u8> = Vec::with_capacity(n1 + n2);
+        let mut fixed1 = 0usize;
+        let mut fixed2 = 0usize;
+        for r in 0..RANKS {
+            let mut rem = g.hand[o1].c[r] + g.hand[o2].c[r];
+            if o1 == 0 {
+                let forced = g.bottom.c[r].saturating_sub(g.played[0].c[r]).min(rem);
+                h1.c[r] += forced;
+                rem -= forced;
+                fixed1 += forced as usize;
+            } else if o2 == 0 {
+                let forced = g.bottom.c[r].saturating_sub(g.played[0].c[r]).min(rem);
+                h2.c[r] += forced;
+                rem -= forced;
+                fixed2 += forced as usize;
+            }
+            for _ in 0..rem {
+                pool.push(r as u8);
+            }
+        }
+        let mut rng = Rng::new(seed ^ 0x9E37_79B9_7F4A_7C15);
+        for i in (1..pool.len()).rev() {
+            let j = rng.below(i + 1);
+            pool.swap(i, j);
+        }
+        let need1 = n1.saturating_sub(fixed1);
+        for &r in &pool[..need1] {
+            h1.c[r as usize] += 1;
+        }
+        for &r in &pool[need1..] {
+            h2.c[r as usize] += 1;
+        }
+        debug_assert_eq!(h1.total() as usize, n1);
+        debug_assert_eq!(h2.total() as usize, n2);
+        debug_assert_eq!(fixed2 + pool.len().saturating_sub(need1), n2);
+        out.inner.hand[o1] = h1;
+        out.inner.hand[o2] = h2;
+        out.refresh_legal();
+        out
+    }
 }
 
 #[pyfunction]
@@ -215,8 +280,11 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("DL_ACT_DIM", DL_ACT_DIM)?;
     m.add("DL_RULE_DIM", DL_RULE_DIM)?;
     m.add("DL_GOD_STATIC_DIM", DL_GOD_STATIC_DIM)?;
+    m.add("DL_BELIEF_DIM", DL_BELIEF_DIM)?;
+    m.add("DL_OPEN_DELTA_DIM", DL_OPEN_DELTA_DIM)?;
     m.add_class::<PyRulesConfig>()?;
     m.add_class::<PyGameEngine>()?;
+    m.add_class::<PyDouLoopEnvBatch>()?;
     m.add_function(wrap_pyfunction!(detect_move_type, m)?)?;
     m.add_function(wrap_pyfunction!(min_steps_str, m)?)?;
     Ok(())
@@ -305,6 +373,36 @@ mod tests {
         let god2 = encode_god_state(&g2);
         assert_eq!(god1.len(), DL_GOD_STATIC_DIM);
         assert_ne!(god1, god2);
+
+        // Zero-cheating determinization preserves acting hand, counts, union, bottom bounds & actor obs!
+        let eng = PyGameEngine {
+            inner: g1.clone(),
+            cached_legal: l1.clone(),
+        };
+        for s in 10..30u64 {
+            let det = eng.determinize_others(s);
+            let me = eng.inner.turn;
+            let o1 = (me + 1) % 3;
+            let o2 = (me + 2) % 3;
+            assert_eq!(det.inner.hand[me].c, eng.inner.hand[me].c);
+            assert_eq!(det.inner.hand[o1].total(), eng.inner.hand[o1].total());
+            assert_eq!(det.inner.hand[o2].total(), eng.inner.hand[o2].total());
+            for r in 0..RANKS {
+                assert_eq!(
+                    det.inner.hand[o1].c[r] + det.inner.hand[o2].c[r],
+                    eng.inner.hand[o1].c[r] + eng.inner.hand[o2].c[r]
+                );
+                if me != 0 {
+                    let forced = eng.inner.bottom.c[r].saturating_sub(eng.inner.played[0].c[r]);
+                    assert!(det.inner.hand[0].c[r] >= forced);
+                }
+            }
+            let (ds, dh, da, dr) = encode_douloop_obs(&det.inner, &det.cached_legal, 64);
+            assert_eq!(ds, s1);
+            assert_eq!(dh, h1);
+            assert_eq!(da, a1);
+            assert_eq!(dr, r1);
+        }
     }
 
     #[test]

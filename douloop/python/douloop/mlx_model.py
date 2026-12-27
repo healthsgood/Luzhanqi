@@ -174,7 +174,7 @@ class MlxDouLoopNet(nn.Module):
         self.semantic_tokens = bool(getattr(cfg, "semantic_tokens", False))
         self.act_loops = max(1, int(getattr(cfg, "act_loops", 1)))
         self.n_state_tok = 5 if self.semantic_tokens else 1
-        ffn_h = max(32, int(round(d * cfg.ffn_mult / 16) * 16))
+        ffn_h = max(8, int(round(d * cfg.ffn_mult / 8) * 8))
         cond_in_dim = cfg.rule_dim + (3 if getattr(cfg, "role_in_adaln", False) else 0)
         self.rule_enc0 = nn.Linear(cond_in_dim, cd)
         self.rule_enc1 = nn.Linear(cd, cd)
