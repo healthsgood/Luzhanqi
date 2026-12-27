@@ -42,9 +42,6 @@ pub const DL3_OFF_PUB: usize = DL3_OFF_POOL + DL3_POOL_DIM; // 245
 pub const DL3_OFF_META: usize = DL3_OFF_PUB + DL3_PUB_DIM; // 425
 pub const DL3_OFF_OPEN_NEXT: usize = DL3_OFF_PUB + DL3_MAT_DIM; // 305
 pub const DL3_OFF_OPEN_PREV: usize = DL3_OFF_PUB + 2 * DL3_MAT_DIM; // 365
-pub const DL3_OFF_ROLE: usize = DL3_OFF_META + 47; // 472..475
-pub const DL3_OFF_OPEN_FLAG_NXT: usize = DL3_OFF_META + 51; // 476
-pub const DL3_OFF_OPEN_FLAG_PREV: usize = DL3_OFF_META + 52; // 477
 
 #[inline]
 fn f32_as_bytes(s: &[f32]) -> &[u8] {
@@ -96,32 +93,37 @@ fn is_largest(a: &MoveInfo) -> bool {
     }
 }
 
-/// Strictly zero-cheating check using ONLY public `others` pool (union of both unseen hands):
+/// Strictly zero-cheating check using ONLY public `others` pool and public `max_opp_cards`:
 /// returns true if no opponent could possibly beat `info` with a higher same-type move OR bomb/rocket.
 #[inline]
-fn is_unbeatable_now(info: &MoveInfo, others: &CardSet) -> bool {
+fn is_unbeatable_now(info: &MoveInfo, mv_size: usize, others: &CardSet, max_opp_cards: usize) -> bool {
     if info.kind == MoveType::Pass {
         return false;
     }
     if info.kind == MoveType::Rocket {
         return true;
     }
-    let others_has_rocket = others.c[13] > 0 && others.c[14] > 0;
+    let others_has_rocket = max_opp_cards >= 2 && others.c[13] > 0 && others.c[14] > 0;
     if others_has_rocket {
         return false;
     }
     let mut others_max_bomb: i32 = -1;
-    for r in 0..NORMAL_RANKS {
-        if others.c[r] >= 4 {
-            others_max_bomb = r as i32;
+    if max_opp_cards >= 4 {
+        for r in 0..NORMAL_RANKS {
+            if others.c[r] >= 4 {
+                others_max_bomb = r as i32;
+            }
         }
     }
     if info.kind == MoveType::Bomb {
         return others_max_bomb <= info.rank;
     }
-    // Any non-bomb move is beaten by any possible 4-of-a-kind in `others`.
+    // Any non-bomb move is beaten by any possible 4-of-a-kind held by a single opponent.
     if others_max_bomb >= 0 {
         return false;
+    }
+    if max_opp_cards < mv_size {
+        return true;
     }
     let rk = info.rank.max(0) as usize;
     match info.kind {
@@ -141,10 +143,35 @@ fn is_unbeatable_now(info: &MoveInfo, others: &CardSet) -> bool {
             }
             true
         }
-        MoveType::Triple | MoveType::TripleOne | MoveType::TripleTwo => {
+        MoveType::Triple => {
             for r in (rk + 1)..NORMAL_RANKS {
                 if others.c[r] >= 3 {
                     return false;
+                }
+            }
+            true
+        }
+        MoveType::TripleOne => {
+            if others.total() < 4 {
+                return true;
+            }
+            for r in (rk + 1)..NORMAL_RANKS {
+                if others.c[r] >= 3 {
+                    return false;
+                }
+            }
+            true
+        }
+        MoveType::TripleTwo => {
+            if others.total() < 5 {
+                return true;
+            }
+            for r in (rk + 1)..NORMAL_RANKS {
+                if others.c[r] >= 3 {
+                    // Require at least one other rank with >= 2 cards to form a valid pair kicker.
+                    if (0..NORMAL_RANKS).any(|q| q != r && others.c[q] >= 2) {
+                        return false;
+                    }
                 }
             }
             true
@@ -326,6 +353,7 @@ pub fn encode_douloop_v3_into(
     let is_peasant = seat != SEAT_LANDLORD;
     let teammate = if seat == 2 { 1 } else { 2 };
     let overtaking_teammate = is_peasant && g.last_player == teammate;
+    let max_opp_cards = nxt_n.max(prev_n);
     let m = cand_ids.len().min(m_cap);
     a_out[..m_cap * DL3_ACT_DIM].fill(0.0);
     av_out[..m_cap].fill(0);
@@ -361,7 +389,7 @@ pub fn encode_douloop_v3_into(
                 if mv.c[r] == 0 {
                     continue;
                 }
-                if (r < NORMAL_RANKS && own.c[r] >= 4 && mv.c[r] < 4)
+                if (r < NORMAL_RANKS && own.c[r] >= 4)
                     || (r >= 13 && own.c[13] > 0 && own.c[14] > 0)
                 {
                     breaks_bomb = true;
@@ -380,7 +408,7 @@ pub fn encode_douloop_v3_into(
         row[76] = if after_steps <= 1 && !after.is_empty() { 1.0 } else { 0.0 };
         row[77] = (sz as f32) / own_total_f;
         row[78] = if overtaking_teammate && info.kind != MoveType::Pass { 1.0 } else { 0.0 };
-        row[79] = if is_unbeatable_now(&info, &others) { 1.0 } else { 0.0 };
+        row[79] = if is_unbeatable_now(&info, sz, &others, max_opp_cards) { 1.0 } else { 0.0 };
     }
 
     r_out[..DL_RULE_DIM].copy_from_slice(&g.rules.to_vec());
@@ -848,5 +876,39 @@ impl PyDouLoopV3EnvBatch {
         encode_douloop_v3_into(g1, &l1, &c1, self.max_hist, self.max_actions, &mut s1, &mut h1, &mut hv1, &mut a1, &mut av1, &mut r1);
         encode_douloop_v3_into(&g2, &l2, &c2, self.max_hist, self.max_actions, &mut s2, &mut h2, &mut hv2, &mut a2, &mut av2, &mut r2);
         s1 == s2 && h1 == h2 && hv1 == hv2 && a1 == a2 && av1 == av2 && r1 == r2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_unbeatable_now_public_bounds() {
+        let bomb3 = CardSet::from_str_cards("3333");
+        let single_a = detect_move(&CardSet::from_str_cards("A"));
+        assert!(!is_unbeatable_now(&single_a, 1, &bomb3, 4)); // 1 opp could hold 3333
+        assert!(is_unbeatable_now(&single_a, 1, &bomb3, 3)); // neither opp has >= 4 cards
+
+        let single_r = detect_move(&CardSet::from_str_cards("R"));
+        let rocket_pool = CardSet::from_str_cards("BR");
+        assert!(!is_unbeatable_now(&single_a, 1, &rocket_pool, 2));
+        assert!(is_unbeatable_now(&single_r, 1, &rocket_pool, 1));
+        let pair_a = detect_move(&CardSet::from_str_cards("AA"));
+        assert!(!is_unbeatable_now(&pair_a, 2, &rocket_pool, 2));
+        assert!(is_unbeatable_now(&pair_a, 2, &rocket_pool, 1));
+
+        // TripleTwo cannot be beaten by KKK + 3 + 4 (no pair kicker available)
+        let tri2 = detect_move(&CardSet::from_str_cards("99933"));
+        let no_pair = CardSet::from_str_cards("KKK34");
+        let with_pair = CardSet::from_str_cards("KKK33");
+        assert!(is_unbeatable_now(&tri2, 5, &no_pair, 5));
+        assert!(!is_unbeatable_now(&tri2, 5, &with_pair, 5));
+
+        // Straight impossible when max_opp_cards < len
+        let str5 = detect_move(&CardSet::from_str_cards("34567"));
+        let higher = CardSet::from_str_cards("45678");
+        assert!(!is_unbeatable_now(&str5, 5, &higher, 5));
+        assert!(is_unbeatable_now(&str5, 5, &higher, 4));
     }
 }

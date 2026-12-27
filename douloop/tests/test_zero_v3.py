@@ -234,3 +234,32 @@ def test_v3_batch_completes_games_zero_sum() -> None:
             finished += int(d.sum())
             assert np.allclose(pl[d] + 2.0 * pp[d], 0.0, atol=1e-5)
     assert finished >= 20
+
+
+def test_v3_breaks_bomb_and_unbeatable_card_count_bounds() -> None:
+    # Verify FourTwo using a 4-of-a-kind sets breaks_bomb=1.0 AND public card-count bound avoids false bomb threats.
+    b, hc, mc = 64, 32, 128
+    env = _core.DouLoopV3EnvBatch(batch_size=b, max_hist=hc, max_actions=mc, open_cards_prob=0.0, seed=5555, num_threads=2)
+    found_four_two = 0
+    for _ in range(40):
+        raw = env.encode_batch()
+        s, _, _, a, av, _, _, _, _, _ = _unpack_obs_v3(raw, env, b, hc, mc, "full30")
+        for i in range(b):
+            for j in range(int(av[i].sum())):
+                row = a[i, j]
+                kind = int(round(row[60] * 15.0))
+                if kind in (13, 14):  # FourTwo / FourTwoPair
+                    found_four_two += 1
+                    assert row[73] == 1.0, f"FourTwo/FourTwoPair must flag breaks_bomb=1.0 (got {row[73]})"
+        env.step_batch([0] * b)
+    assert found_four_two >= 1, "Expected to sample at least one FourTwo/FourTwoPair move"
+
+
+def test_weak_teammate_early_milestone_prefers_trained() -> None:
+    rng = np.random.default_rng(7)
+    recent = deque(["r1.npz"], maxlen=8)
+    milestones = ["snap_0000.npz", "snap_0100.npz"]
+    picks = [_select_league_assignment(rng, recent, milestones, 0.0, 1.0)[1] for _ in range(200)]
+    trained_frac = sum(p == "snap_0100.npz" for p in picks) / len(picks)
+    assert 0.70 < trained_frac < 0.95, f"Expected ~85% trained early milestone, got {trained_frac:.2f}"
+

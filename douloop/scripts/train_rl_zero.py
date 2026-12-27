@@ -170,6 +170,9 @@ def _select_league_assignment(
     if u < weak_tm_prob:
         lg_mode = "P1" if rng.random() < 0.5 else "P2"
         # Pick strictly from the earlier half of snapshots so teammate is genuinely weaker/earlier.
+        # Avoid locking 100% of weak-tm games onto random `snap_0000` during it=100..299.
+        if len(milestone_pool) in (2, 3) and rng.random() < 0.85:
+            return lg_mode, milestone_pool[1]
         if len(milestone_pool) >= 2:
             early = milestone_pool[: max(1, len(milestone_pool) // 2)]
         elif milestone_pool:
@@ -388,6 +391,33 @@ def main() -> None:
     b = args.env_batch
     opp_b_caps = _make_caps((128, 256, 384, 512, 768), b)
     infer_cache: dict[tuple[bool, int, int, int], Any] = {}
+    vopen_cache: dict[tuple[int, int], Any] = {}
+
+    def _get_vopen(bc: int, hc: int):
+        key = (bc, hc)
+        fn = vopen_cache.get(key)
+        if fn is not None:
+            return fn
+
+        @partial(mx.compile, inputs=model.core.state)
+        def _vfwd(s_o, h_i, r_o, hv_i):
+            return mx.stop_gradient(
+                model.value_only(s_o.astype(mx.bfloat16), h_i.astype(mx.bfloat16), r_o.astype(mx.bfloat16), hv_i, num_loops=loops).astype(mx.float32)
+            )
+
+        vopen_cache[key] = _vfwd
+        return _vfwd
+
+    def _run_gathered_vopen(idx: np.ndarray, s_np, h_sl, r_np, hv_sl, od_np, hc: int) -> np.ndarray:
+        n = len(idx)
+        bc = _ceil_cap(n, opp_b_caps)
+        if bc == b and n == b:
+            s_o_mx, r_o_mx = patch_open_mx(mx.array(s_np), mx.array(r_np), mx.array(od_np))
+            return np.asarray(_get_vopen(b, hc)(s_o_mx, mx.array(h_sl), r_o_mx, mx.array(hv_sl)), dtype=np.float32)
+        pidx = np.pad(idx, (0, bc - n), mode="edge")
+        s_o_mx, r_o_mx = patch_open_mx(mx.array(s_np[pidx]), mx.array(r_np[pidx]), mx.array(od_np[pidx]))
+        out = _get_vopen(bc, hc)(s_o_mx, mx.array(h_sl[pidx]), r_o_mx, mx.array(hv_sl[pidx]))
+        return np.asarray(out[:n], dtype=np.float32)
 
     def _get_infer(use_opp: bool, bc: int, hc: int, mc: int):
         key = (use_opp, bc, hc, mc)
@@ -541,11 +571,7 @@ def main() -> None:
                 lp_full[learn_idx] = lp_l
                 exec_act[learn_idx] = act_l
                 if use_open_vgod:
-                    s_o_mx, r_o_mx = patch_open_mx(mx.array(s[learn_idx]), mx.array(r[learn_idx]), mx.array(od_np[learn_idx]))
-                    v_open_mx = mx.stop_gradient(
-                        model.value_only(s_o_mx.astype(mx.bfloat16), mx.array(h_sl[learn_idx]).astype(mx.bfloat16), r_o_mx.astype(mx.bfloat16), mx.array(hv_sl[learn_idx]), num_loops=loops)
-                    )
-                    ev_full[learn_idx] = np.asarray(v_open_mx.astype(mx.float32), dtype=np.float32)
+                    ev_full[learn_idx] = _run_gathered_vopen(learn_idx, s, h_sl, r, hv_sl, od_np, hc)
                 else:
                     ev_full[learn_idx] = np.asarray(ev_mx, dtype=np.float32)
 
