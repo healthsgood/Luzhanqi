@@ -27,7 +27,7 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
-from mlx.utils import tree_flatten
+from mlx.utils import tree_flatten, tree_map
 import numpy as np
 
 from douloop import _core
@@ -49,6 +49,15 @@ def _make_caps(base: tuple[int, ...], top: int) -> tuple[int, ...]:
 
 def _param_count(mod: nn.Module) -> int:
     return sum(int(np.prod(v.shape)) for _, v in tree_flatten(mod.parameters()))
+
+
+def _to_bf16(x):
+    return x.astype(mx.bfloat16) if isinstance(x, mx.array) and x.dtype == mx.float32 else x
+
+
+def _sync_bf16(dst: nn.Module, src: nn.Module) -> None:
+    dst.update(tree_map(_to_bf16, src.parameters()))
+    mx.eval(dst.state)
 
 
 def _unpack_obs_v2(raw, b: int, hc: int, mc: int):
@@ -315,6 +324,7 @@ def main() -> None:
     p.add_argument("--eval-every", type=int, default=0, help="0=skip teacher eval; >0 evaluates every N iters")
     p.add_argument("--eval-deals", type=int, default=250, help="Paired deals/opp during periodic eval")
     p.add_argument("--seed", type=int, default=202699)
+    p.add_argument("--amp-bf16", action="store_true", help="True mixed-precision AMP: FP32 master weights + BF16 compute (100% fused Metal kernels incl. 128x128)")
     p.add_argument("--no-fused-msl", dest="fused_msl", action="store_false")
     p.set_defaults(fused_msl=True)
     args = p.parse_args()
@@ -344,9 +354,20 @@ def main() -> None:
     n_params = _param_count(model.core)
     loops = zcfg.default_loops
 
+    # True AMP: FP32 master weights + AdamW states, dedicated BF16 compute mirrors for zero upcasting.
+    use_amp = bool(args.amp_bf16)
+    amp_shell = DouLoopZeroNet(zcfg, use_fused_msl=args.fused_msl) if use_amp else model
+    roll_actor = build_actor_core(zcfg, use_fused_msl=args.fused_msl) if use_amp else model.core
+    if use_amp:
+        _sync_bf16(amp_shell, model)
+        _sync_bf16(roll_actor, model.core)
+
     # Separate snapshot opponent net (single representative per iter -> zero batch fragmentation!).
     opp_model = build_actor_core(zcfg, use_fused_msl=args.fused_msl)
-    opp_model.update(model.core.parameters())
+    if use_amp:
+        _sync_bf16(opp_model, model.core)
+    else:
+        opp_model.update(model.core.parameters())
     recent_pool: deque[str] = deque(maxlen=8)
     milestone_pool: list[str] = []
     init_snap = str(out_dir / "snap_0000.npz")
@@ -379,7 +400,7 @@ def main() -> None:
         f"[RL-Zero v{feat_ver}] preset={args.preset} d={zcfg.d_model} H={zcfg.num_heads} "
         f"arch={zcfg.num_prelude}+{zcfg.num_loop_blocks}x{loops}+{zcfg.num_postlude} "
         f"| Params={n_params:,} (INT8≈{n_params/1024:.0f} KB) | init={'0-start' if not args.init_npz else args.init_npz} "
-        f"| envB={args.env_batch} thr={args.threads} maxA={max_actions} critic={args.critic_type} open_p={env_open_prob} "
+        f"| envB={args.env_batch} thr={args.threads} maxA={max_actions} amp={'bf16' if use_amp else 'fp32'} critic={args.critic_type} open_p={env_open_prob} "
         f"belief={args.belief_coef}({belief_mode}) lg={args.league_prob:.2f} wtm={weak_tm_prob:.2f} spring={args.spring_double} "
         f"raw_only={args.raw_only} | MLX={mx.default_device()}",
         flush=True,
@@ -399,11 +420,12 @@ def main() -> None:
         if fn is not None:
             return fn
 
-        @partial(mx.compile, inputs=model.core.state)
+        @partial(mx.compile, inputs=roll_actor.state)
         def _vfwd(s_o, h_i, r_o, hv_i):
-            return mx.stop_gradient(
-                model.value_only(s_o.astype(mx.bfloat16), h_i.astype(mx.bfloat16), r_o.astype(mx.bfloat16), hv_i, num_loops=loops).astype(mx.float32)
+            _, state_out, _, _ = roll_actor._encode_trunk(
+                s_o.astype(mx.bfloat16), h_i.astype(mx.bfloat16), r_o.astype(mx.bfloat16), hv_i, num_loops=loops
             )
+            return mx.stop_gradient(roll_actor.ev_head(state_out).squeeze(-1).astype(mx.float32))
 
         vopen_cache[key] = _vfwd
         return _vfwd
@@ -424,7 +446,7 @@ def main() -> None:
         fn = infer_cache.get(key)
         if fn is not None:
             return fn
-        net = opp_model if use_opp else model.core
+        net = opp_model if use_opp else roll_actor
 
         @partial(mx.compile, inputs=net.state)
         def _fwd(s, h, a, r, hv, av, gumbel):
@@ -493,18 +515,32 @@ def main() -> None:
             blind_frac = mx.array(0.0, dtype=mx.float32)
         return total, (pol_loss, vf_loss, ent, kl, clip_frac, b_loss, blind_frac)
 
+    def amp_loss_fn(params_fp32, s, h, hv, a, av, r, act, old_lp, ret, wpt, adv, belief_t, od_t, ent_c_mx):
+        amp_shell.update(tree_map(_to_bf16, params_fp32))
+        return loss_fn(amp_shell, s, h, hv, a, av, r, act, old_lp, ret, wpt, adv, belief_t, od_t, ent_c_mx)
+
     def _get_train_step(hc: int, mc: int):
         key = (hc, mc)
         fn = train_cache.get(key)
         if fn is not None:
             return fn
 
-        @partial(mx.compile, inputs=train_state, outputs=train_state)
-        def _step(s, h, hv, a, av, r, act, old_lp, ret, wpt, adv, bt, od, ent_c_mx):
-            (_, aux), grads = nn.value_and_grad(model, loss_fn)(model, s, h, hv, a, av, r, act, old_lp, ret, wpt, adv, bt, od, ent_c_mx)
-            grads, _ = optim.clip_grad_norm(grads, 1.0)
-            opt.update(model, grads)
-            return aux
+        if use_amp:
+            @partial(mx.compile, inputs=train_state, outputs=train_state)
+            def _step(s, h, hv, a, av, r, act, old_lp, ret, wpt, adv, bt, od, ent_c_mx):
+                (_, aux), grads = mx.value_and_grad(amp_loss_fn)(
+                    model.trainable_parameters(), s, h, hv, a, av, r, act, old_lp, ret, wpt, adv, bt, od, ent_c_mx
+                )
+                grads, _ = optim.clip_grad_norm(grads, 1.0)
+                opt.update(model, grads)
+                return aux
+        else:
+            @partial(mx.compile, inputs=train_state, outputs=train_state)
+            def _step(s, h, hv, a, av, r, act, old_lp, ret, wpt, adv, bt, od, ent_c_mx):
+                (_, aux), grads = nn.value_and_grad(model, loss_fn)(model, s, h, hv, a, av, r, act, old_lp, ret, wpt, adv, bt, od, ent_c_mx)
+                grads, _ = optim.clip_grad_norm(grads, 1.0)
+                opt.update(model, grads)
+                return aux
 
         train_cache[key] = _step
         return _step
@@ -524,6 +560,8 @@ def main() -> None:
         use_league = bool(lg_mode)
         if use_league:
             opp_model.load_weights(opp_path)
+            if use_amp:
+                _sync_bf16(opp_model, opp_model)
 
         t_roll = time.time()
         fin_s, fin_h, fin_hv, fin_a, fin_av, fin_r = [], [], [], [], [], []
@@ -579,23 +617,42 @@ def main() -> None:
                 o_act_mx, _, _, _ = _run_gathered_infer(True, opp_idx, s, h_sl, a_sl, r, hv_sl, av_sl, gumbel_np, hc, mc)
                 exec_act[opp_idx] = np.asarray(o_act_mx, dtype=np.int32)
 
-            # Record only learner's moves (compact fp16 / uint8 on CPU!)
+            # Record only learner's moves (vectorized fp16 cast once per step, then slice copy!)
             bf_is_u8 = belief_mode == "full30"
-            for i in learn_idx:
-                slot_traj[i].append((
-                    s[i].astype(np.float16).copy(),
-                    h[i].astype(np.float16).copy(),
-                    hv[i].copy(),
-                    a[i].astype(np.float16).copy(),
-                    av[i].copy(),
-                    r[i].astype(np.float16).copy(),
-                    int(act_full[i]),
-                    float(lp_full[i]),
-                    float(ev_full[i]),
-                    int(seat[i]),
-                    bf[i].copy() if bf_is_u8 else bf[i].astype(np.float16).copy(),
-                    od_np[i].astype(np.float16).copy() if use_open_vgod else None,
-                ))
+            if len(learn_idx) > 0:
+                if len(learn_idx) == b:
+                    s_l = s.astype(np.float16)
+                    h_l = h.astype(np.float16)
+                    hv_l = hv
+                    a_l = a.astype(np.float16)
+                    av_l = av
+                    r_l_arr = r.astype(np.float16)
+                    bf_l = bf if bf_is_u8 else bf.astype(np.float16)
+                    od_l = od_np.astype(np.float16) if use_open_vgod else None
+                else:
+                    s_l = s[learn_idx].astype(np.float16)
+                    h_l = h[learn_idx].astype(np.float16)
+                    hv_l = hv[learn_idx]
+                    a_l = a[learn_idx].astype(np.float16)
+                    av_l = av[learn_idx]
+                    r_l_arr = r[learn_idx].astype(np.float16)
+                    bf_l = bf[learn_idx] if bf_is_u8 else bf[learn_idx].astype(np.float16)
+                    od_l = od_np[learn_idx].astype(np.float16) if use_open_vgod else None
+                for k, i in enumerate(learn_idx):
+                    slot_traj[i].append((
+                        s_l[k].copy(),
+                        h_l[k].copy(),
+                        hv_l[k].copy(),
+                        a_l[k].copy(),
+                        av_l[k].copy(),
+                        r_l_arr[k].copy(),
+                        int(act_full[i]),
+                        float(lp_full[i]),
+                        float(ev_full[i]),
+                        int(seat[i]),
+                        bf_l[k].copy(),
+                        od_l[k].copy() if use_open_vgod else None,
+                    ))
 
             done, winner, pay_l, pay_p, spring, bombs, _ = _unpack_step(env.step_batch(exec_act.tolist()), b)
             roll_steps += 1
@@ -699,6 +756,8 @@ def main() -> None:
                 bl_s += float(aux[6].item())
                 n_steps += 1
         dt_tr = time.time() - t_tr
+        if use_amp and n_steps > 0:
+            _sync_bf16(roll_actor, model.core)
         g_per_h = total_games / max(1e-6, time.time() - t_global) * 3600.0
         it_gh = games_it / max(1e-6, dt_roll + dt_tr) * 3600.0
 

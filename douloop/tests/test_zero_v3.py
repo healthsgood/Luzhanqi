@@ -263,3 +263,49 @@ def test_weak_teammate_early_milestone_prefers_trained() -> None:
     trained_frac = sum(p == "snap_0100.npz" for p in picks) / len(picks)
     assert 0.70 < trained_frac < 0.95, f"Expected ~85% trained early milestone, got {trained_frac:.2f}"
 
+
+def test_v3_amp_bf16_sync_and_fp32_master() -> None:
+    from train_rl_zero import _sync_bf16, _to_bf16
+    from mlx.utils import tree_map
+
+    zcfg = build_zero_config("d32_champ", use_belief_head=True, feat_ver=3, belief_mode="full30")
+    master = DouLoopZeroNet(zcfg, use_fused_msl=False)
+    amp_shell = DouLoopZeroNet(zcfg, use_fused_msl=False)
+    roll_actor = build_actor_core(zcfg, use_fused_msl=False)
+    _sync_bf16(roll_actor, master.core)
+
+    b, hc, mc = 4, 16, 24
+    s = mx.random.normal((b, 479))
+    h = mx.random.normal((b, hc, 24))
+    a = mx.random.normal((b, mc, 80))
+    r = mx.zeros((b, 12))
+    hv = mx.ones((b, hc), dtype=mx.bool_)
+    av = mx.ones((b, mc), dtype=mx.bool_)
+
+    # Compiled roll_actor runs in BF16 and tracks _sync_bf16 updates cleanly
+    @partial(mx.compile, inputs=roll_actor.state)
+    def _fwd(s_, h_, a_, r_, hv_, av_):
+        return roll_actor(s_.astype(mx.bfloat16), h_.astype(mx.bfloat16), a_.astype(mx.bfloat16), r_.astype(mx.bfloat16), hv_, av_, num_loops=zcfg.default_loops)[0]
+
+    out1 = _fwd(s, h, a, r, hv, av)
+    assert out1.dtype == mx.bfloat16
+    o1_np = np.asarray(out1.astype(mx.float32))
+    master.core.score_head.weight = master.core.score_head.weight * 2.5 + 0.3
+    mx.eval(master.core.state)
+    _sync_bf16(roll_actor, master.core)
+    o2_np = np.asarray(_fwd(s, h, a, r, hv, av).astype(mx.float32))
+    assert np.max(np.abs(o1_np - o2_np)) > 1e-2
+
+    # Master weights remain FP32 after BF16 AMP value_and_grad
+    def amp_loss(params):
+        amp_shell.update(tree_map(_to_bf16, params))
+        lg, _, ev, blg = amp_shell(s.astype(mx.bfloat16), h.astype(mx.bfloat16), a.astype(mx.bfloat16), r.astype(mx.bfloat16), hv, av, num_loops=zcfg.default_loops)
+        assert lg.dtype == mx.bfloat16
+        return mx.mean(lg.astype(mx.float32) ** 2) + mx.mean(ev.astype(mx.float32) ** 2) + mx.mean(blg.astype(mx.float32) ** 2)
+
+    l_val, grads = mx.value_and_grad(amp_loss)(master.trainable_parameters())
+    mx.eval(l_val, grads)
+    assert master.core.score_head.weight.dtype == mx.float32
+    assert grads["core"]["score_head"]["weight"].dtype == mx.float32
+
+
