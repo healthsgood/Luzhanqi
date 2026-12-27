@@ -63,12 +63,13 @@ class MlxSwiGLU(nn.Module):
 
 
 class MlxAdaLNBlock(nn.Module):
-    def __init__(self, d_model: int, num_heads: int, ffn_hidden: int, use_fused_msl: bool | None = None) -> None:
+    def __init__(self, d_model: int, num_heads: int, ffn_hidden: int, cond_dim: int | None = None, use_fused_msl: bool | None = None) -> None:
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = d_model // num_heads
         self.scale = 1.0 / math.sqrt(self.head_dim)
         self.use_fused_msl = use_fused_msl
+        cd = d_model if cond_dim is None else cond_dim
         self.norm1_w = mx.ones((d_model,))
         self.norm2_w = mx.ones((d_model,))
         self.q_norm_w = mx.ones((self.head_dim,))
@@ -76,7 +77,7 @@ class MlxAdaLNBlock(nn.Module):
         self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
         self.proj = nn.Linear(d_model, d_model, bias=False)
         self.ffn = MlxSwiGLU(d_model, ffn_hidden)
-        self.ada = nn.Linear(d_model, 4 * d_model)
+        self.ada = nn.Linear(cd, 4 * d_model)
         self.ada.weight = mx.zeros_like(self.ada.weight)
         self.ada.bias = mx.zeros_like(self.ada.bias)
 
@@ -103,12 +104,13 @@ class MlxAdaLNBlock(nn.Module):
 
 
 class MlxCrossActionBlock(nn.Module):
-    def __init__(self, d_model: int, num_heads: int, ffn_hidden: int, use_fused_msl: bool | None = None) -> None:
+    def __init__(self, d_model: int, num_heads: int, ffn_hidden: int, cond_dim: int | None = None, use_fused_msl: bool | None = None) -> None:
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = d_model // num_heads
         self.scale = 1.0 / math.sqrt(self.head_dim)
         self.use_fused_msl = use_fused_msl
+        cd = d_model if cond_dim is None else cond_dim
         self.nq_w = mx.ones((d_model,))
         self.nkv_w = mx.ones((d_model,))
         self.nsa_w = mx.ones((d_model,))
@@ -123,7 +125,7 @@ class MlxCrossActionBlock(nn.Module):
         self.sa_qkv = nn.Linear(d_model, 3 * d_model, bias=False)
         self.sa_out = nn.Linear(d_model, d_model, bias=False)
         self.ffn = MlxSwiGLU(d_model, ffn_hidden)
-        self.ada = nn.Linear(d_model, 6 * d_model)
+        self.ada = nn.Linear(cd, 6 * d_model)
         self.ada.weight = mx.zeros_like(self.ada.weight)
         self.ada.bias = mx.zeros_like(self.ada.bias)
 
@@ -168,22 +170,42 @@ class MlxDouLoopNet(nn.Module):
         self.cfg = cfg
         self.use_fused_msl = use_fused_msl
         d = cfg.d_model
+        cd = cfg.cond_dim if getattr(cfg, "cond_dim", 0) > 0 else d
+        self.semantic_tokens = bool(getattr(cfg, "semantic_tokens", False))
+        self.act_loops = max(1, int(getattr(cfg, "act_loops", 1)))
+        self.n_state_tok = 5 if self.semantic_tokens else 1
         ffn_h = max(32, int(round(d * cfg.ffn_mult / 16) * 16))
         cond_in_dim = cfg.rule_dim + (3 if getattr(cfg, "role_in_adaln", False) else 0)
-        self.rule_enc0 = nn.Linear(cond_in_dim, d)
-        self.rule_enc1 = nn.Linear(d, d)
-        self.static_enc0 = nn.Linear(cfg.static_dim, d)
-        self.static_enc1 = nn.Linear(d, d)
+        self.rule_enc0 = nn.Linear(cond_in_dim, cd)
+        self.rule_enc1 = nn.Linear(cd, cd)
+        if self.semantic_tokens:
+            # Exact 1:1 partition of 182-dim s_vec into 5 semantic tokens:
+            #   own (hand 0:15 + min_steps 181:182 = 16)
+            #   pool (others 15:30 + played 90:105 = 30)
+            #   pub (bottom 30:45 + open slots 45:90 = 60)
+            #   shape (own shapes 121:181 = 60)
+            #   meta (scalars & role 105:121 = 16)
+            self.tok_own = nn.Linear(16, d)
+            self.tok_pool = nn.Linear(30, d)
+            self.tok_pub = nn.Linear(60, d)
+            self.tok_shape = nn.Linear(60, d)
+            self.tok_meta = nn.Linear(16, d)
+            self.state_pos = mx.random.normal((1, 5, d)) * 0.02
+        else:
+            self.static_enc0 = nn.Linear(cfg.static_dim, d)
+            self.static_enc1 = nn.Linear(d, d)
         self.hist_enc = nn.Linear(cfg.hist_dim, d)
         self.hist_pos = mx.random.normal((1, cfg.max_hist, d)) * 0.02
         self.act_enc0 = nn.Linear(cfg.act_dim, d)
         self.act_enc1 = nn.Linear(d, d)
         self.loop_step_emb = mx.random.normal((cfg.max_loops, d)) * 0.02
+        if self.act_loops > 1:
+            self.act_step_emb = mx.random.normal((self.act_loops, d)) * 0.02
 
-        self.pre_blocks = [MlxAdaLNBlock(d, cfg.num_heads, ffn_h, use_fused_msl=use_fused_msl) for _ in range(cfg.num_prelude)]
-        self.loop_blocks = [MlxAdaLNBlock(d, cfg.num_heads, ffn_h, use_fused_msl=use_fused_msl) for _ in range(cfg.num_loop_blocks)]
-        self.post_blocks = [MlxAdaLNBlock(d, cfg.num_heads, ffn_h, use_fused_msl=use_fused_msl) for _ in range(cfg.num_postlude)]
-        self.cross_blocks = [MlxCrossActionBlock(d, cfg.num_heads, ffn_h, use_fused_msl=use_fused_msl) for _ in range(cfg.num_cross_layers)]
+        self.pre_blocks = [MlxAdaLNBlock(d, cfg.num_heads, ffn_h, cond_dim=cd, use_fused_msl=use_fused_msl) for _ in range(cfg.num_prelude)]
+        self.loop_blocks = [MlxAdaLNBlock(d, cfg.num_heads, ffn_h, cond_dim=cd, use_fused_msl=use_fused_msl) for _ in range(cfg.num_loop_blocks)]
+        self.post_blocks = [MlxAdaLNBlock(d, cfg.num_heads, ffn_h, cond_dim=cd, use_fused_msl=use_fused_msl) for _ in range(cfg.num_postlude)]
+        self.cross_blocks = [MlxCrossActionBlock(d, cfg.num_heads, ffn_h, cond_dim=cd, use_fused_msl=use_fused_msl) for _ in range(cfg.num_cross_layers)]
 
         self.out_norm_w = mx.ones((d,))
         self.act_norm_w = mx.ones((d,))
@@ -204,11 +226,19 @@ class MlxDouLoopNet(nn.Module):
         bsz, h_len, _ = h_vec.shape
         cond_in = mx.concatenate([r_vec, s_vec[:, 113:116]], axis=-1) if getattr(self.cfg, "role_in_adaln", False) else r_vec
         cond = self.rule_enc1(nn.silu(self.rule_enc0(cond_in)))
-        s_tok = self.static_enc1(nn.silu(self.static_enc0(s_vec)))[:, None, :]
+        if self.semantic_tokens:
+            t_own = self.tok_own(mx.concatenate([s_vec[:, 0:15], s_vec[:, 181:182]], axis=-1))
+            t_pool = self.tok_pool(mx.concatenate([s_vec[:, 15:30], s_vec[:, 90:105]], axis=-1))
+            t_pub = self.tok_pub(s_vec[:, 30:90])
+            t_shape = self.tok_shape(s_vec[:, 121:181])
+            t_meta = self.tok_meta(s_vec[:, 105:121])
+            s_tok = mx.stack([t_own, t_pool, t_pub, t_shape, t_meta], axis=1) + self.state_pos.astype(h_vec.dtype)
+        else:
+            s_tok = self.static_enc1(nn.silu(self.static_enc0(s_vec)))[:, None, :]
         h_tok = self.hist_enc(h_vec) + self.hist_pos[:, -h_len:, :].astype(h_vec.dtype)
         x = mx.concatenate([s_tok, h_tok], axis=1)
 
-        s_ok = mx.ones((bsz, 1), dtype=mx.bool_)
+        s_ok = mx.ones((bsz, self.n_state_tok), dtype=mx.bool_)
         ctx_valid = mx.concatenate([s_ok, h_valid], axis=1)
         use_fused = fused_msl_enabled(self.use_fused_msl)
         ctx_bias = None if use_fused else mx.where(ctx_valid[:, None, None, :], mx.array(0.0, dtype=x.dtype), mx.array(-1e4, dtype=x.dtype))
@@ -229,11 +259,19 @@ class MlxDouLoopNet(nn.Module):
             x = blk(x, cond, ctx_bias, ctx_valid)
 
         ctx = mx.fast.rms_norm(x, self.out_norm_w, 1e-6)
-        state_out = ctx[:, 0, :]
+        state_out = mx.mean(ctx[:, : self.n_state_tok, :], axis=1) if self.semantic_tokens else ctx[:, 0, :]
 
         a_tok = self.act_enc1(nn.silu(self.act_enc0(a_vec)))
-        for cblk in self.cross_blocks:
-            a_tok = cblk(a_tok, ctx, cond, ctx_bias, a_bias, ctx_valid, a_valid)
+        if self.act_loops > 1:
+            a0 = a_tok
+            for ak in range(self.act_loops):
+                astep = self.act_step_emb[ak][None, None, :].astype(a_tok.dtype)
+                a_tok = a_tok + 0.25 * a0 + astep if ak > 0 else a_tok + astep
+                for cblk in self.cross_blocks:
+                    a_tok = cblk(a_tok, ctx, cond, ctx_bias, a_bias, ctx_valid, a_valid)
+        else:
+            for cblk in self.cross_blocks:
+                a_tok = cblk(a_tok, ctx, cond, ctx_bias, a_bias, ctx_valid, a_valid)
 
         a_out = mx.fast.rms_norm(a_tok, self.act_norm_w, 1e-6)
         logits = self.score_head(a_out).squeeze(-1)

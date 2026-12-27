@@ -46,6 +46,10 @@ class DouLoopConfig:
     loop_inject_scale: float = 0.25
     # When True, feeds the 3-dim role one-hot (s_vec[:, 113:116]) into rule_enc -> AdaLN-Zero (+96 params)
     role_in_adaln: bool = False
+    # v2 zero-bloat options (defaults preserve exact v1 checkpoint compatibility)
+    cond_dim: int = 0          # 0 => d_model; e.g. 16 shrinks AdaLN projection budget by ~11K params
+    semantic_tokens: bool = False  # True => split 182-dim s_vec into 5 semantic tokens
+    act_loops: int = 1         # Shared-weight loop count inside CrossActionBlock
 
 
 class RMSNorm(nn.Module):

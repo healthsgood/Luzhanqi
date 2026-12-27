@@ -148,3 +148,45 @@ def test_role_in_adaln_param_delta_and_parity() -> None:
     assert _max_rel(mx.where(av, out_f[0], 0.0), mx.where(av, out_p[0], 0.0)) <= 3e-5
     assert _max_rel(out_f[1], out_p[1]) <= 3e-5
     assert _max_rel(out_f[2], out_p[2]) <= 3e-5
+
+
+def test_v2_semantic_tokens_compact_cond_and_act_loops() -> None:
+    mx.random.seed(2028)
+    cfg_v2 = DouLoopConfig(
+        static_dim=182,
+        hist_dim=24,
+        act_dim=32,
+        rule_dim=12,
+        max_hist=64,
+        d_model=32,
+        num_heads=4,
+        default_loops=3,
+        role_in_adaln=True,
+        cond_dim=16,
+        semantic_tokens=True,
+        act_loops=2,
+    )
+    model = MlxDouLoopNet(cfg_v2, use_fused_msl=True)
+    n_v2 = sum(int(v.size) for _, v in tree_flatten(model.parameters()))
+    assert n_v2 < 92_000, f"expected compact v2 (<92K), got {n_v2}"
+
+    s, h, a, r, hv, av = _make_inputs(6, 24, 16)
+    out_f = model(s, h, a, r, hv, av, num_loops=3)
+    def loss_fn(m):
+        l, wp, ev = m(s, h, a, r, hv, av, num_loops=3)
+        return mx.mean(mx.where(av, l, 0.0) ** 2) + mx.mean(wp**2) + mx.mean(ev**2)
+    val_f, grads_f = nn.value_and_grad(model, loss_fn)(model)
+    mx.eval(*out_f, val_f, grads_f)
+
+    _set_fused(model, False)
+    out_p = model(s, h, a, r, hv, av, num_loops=3)
+    val_p, grads_p = nn.value_and_grad(model, loss_fn)(model)
+    mx.eval(*out_p, val_p, grads_p)
+
+    assert _max_rel(mx.where(av, out_f[0], 0.0), mx.where(av, out_p[0], 0.0)) <= 4e-5
+    assert _max_rel(out_f[1], out_p[1]) <= 4e-5
+    assert _max_rel(out_f[2], out_p[2]) <= 4e-5
+    flat_f = dict(tree_flatten(grads_f))
+    flat_p = dict(tree_flatten(grads_p))
+    for k in flat_p:
+        assert _max_rel(flat_f[k], flat_p[k]) <= 2e-4, f"v2 grad mismatch on {k}"

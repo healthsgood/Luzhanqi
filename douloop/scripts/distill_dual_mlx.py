@@ -49,9 +49,12 @@ def _eval_vs_teacher_mlx(
     max_hist: int,
     loops: int,
     seed0: int = 90000,
+    eval_mode: str = "both",
 ) -> dict[str, float]:
     l_wins = p_wins = 0
     l_adp = p_adp = 0.0
+    do_l = eval_mode in ("both", "landlord")
+    do_p = eval_mode in ("both", "peasant")
 
     def student_act(e: _core.GameEngine) -> int:
         m = e.num_legal()
@@ -90,23 +93,31 @@ def _eval_vs_teacher_mlx(
 
     for d in range(deals):
         seed = seed0 + d
-        e = _core.GameEngine(seed=seed, seat_rot=0)
-        while not e.over:
-            e.step_index(student_act(e) if e.turn == 0 else opp_act(e))
-        l_wins += int(e.winner == 0)
-        l_adp += e.payoff(0)
+        if do_l:
+            e = _core.GameEngine(seed=seed, seat_rot=0)
+            while not e.over:
+                e.step_index(student_act(e) if e.turn == 0 else opp_act(e))
+            l_wins += int(e.winner == 0)
+            l_adp += e.payoff(0)
 
-        e = _core.GameEngine(seed=seed, seat_rot=0)
-        while not e.over:
-            e.step_index(opp_act(e) if e.turn == 0 else student_act(e))
-        p_wins += int(e.winner == 1)
-        p_adp += e.payoff(1)
+        if do_p:
+            e = _core.GameEngine(seed=seed, seat_rot=0)
+            while not e.over:
+                e.step_index(opp_act(e) if e.turn == 0 else student_act(e))
+            p_wins += int(e.winner == 1)
+            p_adp += e.payoff(1)
 
-    wp_l = l_wins / deals
-    wp_p = p_wins / deals
-    adp_l = l_adp / deals
-    adp_p = p_adp / deals
-    return {"wp_l": wp_l, "wp_p": wp_p, "wp": 0.5 * (wp_l + wp_p), "adp_l": adp_l, "adp_p": adp_p, "adp": 0.5 * (adp_l + adp_p)}
+    wp_l = l_wins / deals if do_l else float("nan")
+    wp_p = p_wins / deals if do_p else float("nan")
+    adp_l = l_adp / deals if do_l else float("nan")
+    adp_p = p_adp / deals if do_p else float("nan")
+    if do_l and do_p:
+        wp, adp = 0.5 * (wp_l + wp_p), 0.5 * (adp_l + adp_p)
+    elif do_l:
+        wp, adp = wp_l, adp_l
+    else:
+        wp, adp = wp_p, adp_p
+    return {"wp_l": wp_l, "wp_p": wp_p, "wp": wp, "adp_l": adp_l, "adp_p": adp_p, "adp": adp}
 
 
 def _train_one(
@@ -128,14 +139,19 @@ def _train_one(
         d_model=d_model,
         num_heads=num_heads,
         default_loops=loops,
+        num_loop_blocks=args.loop_blocks,
         role_in_adaln=args.role_in_adaln,
+        cond_dim=args.cond_dim,
+        semantic_tokens=args.semantic_tokens,
+        act_loops=args.act_loops,
     )
     model = MlxDouLoopNet(cfg, use_fused_msl=args.fused_msl)
     n_params = _param_count(model)
     mode_str = f"bucketed={args.buckets}" if args.bucketed else f"fixed={args.max_hist}x{data['a'].shape[1]}"
     print(
-        f"\n=== [{tag} MLX] d={d_model} H={num_heads} (hd={d_model//num_heads}) K={loops} "
+        f"\n=== [{tag} MLX] d={d_model} H={num_heads} (hd={d_model//num_heads}) arch=1+{args.loop_blocks}x{loops}+1 "
         f"| {mode_str} B={args.batch_size} fused={args.fused_msl} role_adaln={args.role_in_adaln} "
+        f"cd={args.cond_dim or d_model} sem5={args.semantic_tokens} K_act={args.act_loops} "
         f"| Params={n_params:,} (INT8≈{n_params/1024:.0f} KB) ===",
         flush=True,
     )
@@ -278,15 +294,29 @@ def _train_one(
     out_npz = out_dir / f"{tag}_mlx.npz"
     model.save_weights(str(out_npz))
 
+    eval_mode = "landlord" if args.seat_filter == 0 else ("peasant" if args.seat_filter in (1, 2, 12) else "both")
     for opp, label in (("pdc", "PDC u600k"), ("dz", "DouZero-ADP")):
-        res = _eval_vs_teacher_mlx(model, teachers, opp, args.eval_deals, args.max_hist, loops)
-        print(
-            f"  [Eval {args.eval_deals*2}g vs {label}] "
-            f"L: {100*res['wp_l']:.1f}% ({res['adp_l']:+.3f}) | "
-            f"P: {100*res['wp_p']:.1f}% ({res['adp_p']:+.3f}) | "
-            f"All: {100*res['wp']:.1f}% ({res['adp']:+.3f})",
-            flush=True,
-        )
+        res = _eval_vs_teacher_mlx(model, teachers, opp, args.eval_deals, args.max_hist, loops, eval_mode=eval_mode)
+        if eval_mode == "landlord":
+            print(
+                f"  [Eval {args.eval_deals}g L-only vs {label}] "
+                f"L: {100*res['wp_l']:.1f}% ({res['adp_l']:+.3f})",
+                flush=True,
+            )
+        elif eval_mode == "peasant":
+            print(
+                f"  [Eval {args.eval_deals}g P-only vs {label}] "
+                f"P: {100*res['wp_p']:.1f}% ({res['adp_p']:+.3f})",
+                flush=True,
+            )
+        else:
+            print(
+                f"  [Eval {args.eval_deals*2}g vs {label}] "
+                f"L: {100*res['wp_l']:.1f}% ({res['adp_l']:+.3f}) | "
+                f"P: {100*res['wp_p']:.1f}% ({res['adp_p']:+.3f}) | "
+                f"All: {100*res['wp']:.1f}% ({res['adp']:+.3f})",
+                flush=True,
+            )
 
 
 def main() -> None:
@@ -304,6 +334,13 @@ def main() -> None:
     p.add_argument("--no-fused-msl", dest="fused_msl", action="store_false")
     p.set_defaults(fused_msl=True)
     p.add_argument("--role-in-adaln", action="store_true", help="Feed 3-dim role one-hot (s[:,113:116]) into AdaLN-Zero")
+    p.add_argument("--loop-blocks", type=int, default=2, help="Number of shared blocks inside the looped core")
+    p.add_argument("--loops", type=int, default=3, help="Number of shared-core loop iterations")
+    p.add_argument("--tag", default="", help="Optional custom output tag prefix (single size only)")
+    p.add_argument("--seat-filter", type=int, default=-1, help="-1=all seats, 0=landlord only, 12=peasant only")
+    p.add_argument("--cond-dim", type=int, default=0, help="AdaLN condition bottleneck dim (0 = d_model)")
+    p.add_argument("--semantic-tokens", action="store_true", help="Split 182-dim s_vec into 5 semantic tokens")
+    p.add_argument("--act-loops", type=int, default=1, help="Shared-weight loop count inside CrossActionBlock")
     p.add_argument("--lr", type=float, default=1.6e-3)
     p.add_argument("--eval-deals", type=int, default=120)
     p.add_argument("--seed", type=int, default=20261)
@@ -323,16 +360,30 @@ def main() -> None:
         keys = parts[0].keys()
         data = {k: np.concatenate([pt[k] for pt in parts], axis=0) for k in keys}
         del parts
+    if args.seat_filter >= 0:
+        if "seat" not in data:
+            raise ValueError("Dataset does not contain 'seat' array required by --seat-filter")
+        seat = data["seat"]
+        mask = (seat != 0) if args.seat_filter == 12 else (seat == args.seat_filter)
+        n_before = int(mask.shape[0])
+        data = {k: v[mask] for k, v in data.items()}
+        print(f"[Filter] seat_filter={args.seat_filter}: kept {data['s'].shape[0]:,}/{n_before:,} states ({100*data['s'].shape[0]/n_before:.1f}%)", flush=True)
     print(f"[Cache] Ready ({len(cache_paths)} file(s)): {data['s'].shape[0]:,} states in {time.time()-t0:.1f}s (MLX {mx.default_device()})", flush=True)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     teachers = DualTeacherBundle() if args.eval_deals > 0 else None
 
-    for ds in args.sizes.split(","):
-        d = int(ds.strip())
+    sizes = [int(ds.strip()) for ds in args.sizes.split(",")]
+    for d in sizes:
         nh = _resolve_heads(d, args.heads)
-        _train_one(f"DL_d{d}_K3", d, nh, 3, data, teachers, args, out_dir)
+        if args.tag and len(sizes) == 1:
+            tag = args.tag
+        elif args.loop_blocks == 2:
+            tag = f"DL_d{d}_K{args.loops}"
+        else:
+            tag = f"DL_d{d}_1+{args.loop_blocks}x{args.loops}+1"
+        _train_one(tag, d, nh, args.loops, data, teachers, args, out_dir)
 
 
 if __name__ == "__main__":
