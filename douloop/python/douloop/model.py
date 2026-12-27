@@ -44,6 +44,8 @@ class DouLoopConfig:
     max_loops: int = 6
     default_loops: int = 3
     loop_inject_scale: float = 0.25
+    # When True, feeds the 3-dim role one-hot (s_vec[:, 113:116]) into rule_enc -> AdaLN-Zero (+96 params)
+    role_in_adaln: bool = False
 
 
 class RMSNorm(nn.Module):
@@ -191,8 +193,9 @@ class DouLoopNet(nn.Module):
         ffn_h = int(round(d * cfg.ffn_mult / 16) * 16)
         ffn_h = max(32, ffn_h)
 
+        cond_in_dim = cfg.rule_dim + (3 if cfg.role_in_adaln else 0)
         self.rule_enc = nn.Sequential(
-            nn.Linear(cfg.rule_dim, d),
+            nn.Linear(cond_in_dim, d),
             nn.SiLU(),
             nn.Linear(d, d),
         )
@@ -243,7 +246,8 @@ class DouLoopNet(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Returns (action_logits [B, M], wp_logit [B], ev_symlog [B])."""
         bsz, h_len, _ = h_vec.shape
-        cond = self.rule_enc(r_vec)
+        cond_in = torch.cat([r_vec, s_vec[:, 113:116]], dim=-1) if self.cfg.role_in_adaln else r_vec
+        cond = self.rule_enc(cond_in)
 
         s_tok = self.static_enc(s_vec).unsqueeze(1)  # [B, 1, D]
         pos_slice = self.hist_pos[:, -h_len:, :]

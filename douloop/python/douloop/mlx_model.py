@@ -169,7 +169,8 @@ class MlxDouLoopNet(nn.Module):
         self.use_fused_msl = use_fused_msl
         d = cfg.d_model
         ffn_h = max(32, int(round(d * cfg.ffn_mult / 16) * 16))
-        self.rule_enc0 = nn.Linear(cfg.rule_dim, d)
+        cond_in_dim = cfg.rule_dim + (3 if getattr(cfg, "role_in_adaln", False) else 0)
+        self.rule_enc0 = nn.Linear(cond_in_dim, d)
         self.rule_enc1 = nn.Linear(d, d)
         self.static_enc0 = nn.Linear(cfg.static_dim, d)
         self.static_enc1 = nn.Linear(d, d)
@@ -201,7 +202,8 @@ class MlxDouLoopNet(nn.Module):
         num_loops: int | None = None,
     ) -> tuple[mx.array, mx.array, mx.array]:
         bsz, h_len, _ = h_vec.shape
-        cond = self.rule_enc1(nn.silu(self.rule_enc0(r_vec)))
+        cond_in = mx.concatenate([r_vec, s_vec[:, 113:116]], axis=-1) if getattr(self.cfg, "role_in_adaln", False) else r_vec
+        cond = self.rule_enc1(nn.silu(self.rule_enc0(cond_in)))
         s_tok = self.static_enc1(nn.silu(self.static_enc0(s_vec)))[:, None, :]
         h_tok = self.hist_enc(h_vec) + self.hist_pos[:, -h_len:, :].astype(h_vec.dtype)
         x = mx.concatenate([s_tok, h_tok], axis=1)

@@ -128,3 +128,23 @@ def test_compiled_bf16_step_matches_pure() -> None:
     assert _max_rel(mx.where(av, out_c[0], 0.0), mx.where(av, out_p[0], 0.0)) <= 3e-2
     assert _max_rel(out_c[1], out_p[1]) <= 3e-2
     assert _max_rel(out_c[2], out_p[2]) <= 3e-2
+
+
+def test_role_in_adaln_param_delta_and_parity() -> None:
+    mx.random.seed(2027)
+    base_cfg = DouLoopConfig(static_dim=182, hist_dim=24, act_dim=32, rule_dim=12, max_hist=64, d_model=32, num_heads=4, default_loops=3)
+    role_cfg = DouLoopConfig(static_dim=182, hist_dim=24, act_dim=32, rule_dim=12, max_hist=64, d_model=32, num_heads=4, default_loops=3, role_in_adaln=True)
+    m_base = MlxDouLoopNet(base_cfg, use_fused_msl=True)
+    m_role = MlxDouLoopNet(role_cfg, use_fused_msl=True)
+    n_base = sum(int(v.size) for _, v in tree_flatten(m_base.parameters()))
+    n_role = sum(int(v.size) for _, v in tree_flatten(m_role.parameters()))
+    assert n_role - n_base == 96  # exactly +3 * 32 weights on rule_enc0
+
+    s, h, a, r, hv, av = _make_inputs(6, 24, 16)
+    out_f = m_role(s, h, a, r, hv, av, num_loops=3)
+    _set_fused(m_role, False)
+    out_p = m_role(s, h, a, r, hv, av, num_loops=3)
+    mx.eval(*out_f, *out_p)
+    assert _max_rel(mx.where(av, out_f[0], 0.0), mx.where(av, out_p[0], 0.0)) <= 3e-5
+    assert _max_rel(out_f[1], out_p[1]) <= 3e-5
+    assert _max_rel(out_f[2], out_p[2]) <= 3e-5

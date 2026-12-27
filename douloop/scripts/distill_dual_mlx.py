@@ -128,13 +128,14 @@ def _train_one(
         d_model=d_model,
         num_heads=num_heads,
         default_loops=loops,
+        role_in_adaln=args.role_in_adaln,
     )
     model = MlxDouLoopNet(cfg, use_fused_msl=args.fused_msl)
     n_params = _param_count(model)
     mode_str = f"bucketed={args.buckets}" if args.bucketed else f"fixed={args.max_hist}x{data['a'].shape[1]}"
     print(
         f"\n=== [{tag} MLX] d={d_model} H={num_heads} (hd={d_model//num_heads}) K={loops} "
-        f"| {mode_str} B={args.batch_size} fused={args.fused_msl} "
+        f"| {mode_str} B={args.batch_size} fused={args.fused_msl} role_adaln={args.role_in_adaln} "
         f"| Params={n_params:,} (INT8≈{n_params/1024:.0f} KB) ===",
         flush=True,
     )
@@ -302,6 +303,7 @@ def main() -> None:
     p.set_defaults(bucketed=True)
     p.add_argument("--no-fused-msl", dest="fused_msl", action="store_false")
     p.set_defaults(fused_msl=True)
+    p.add_argument("--role-in-adaln", action="store_true", help="Feed 3-dim role one-hot (s[:,113:116]) into AdaLN-Zero")
     p.add_argument("--lr", type=float, default=1.6e-3)
     p.add_argument("--eval-deals", type=int, default=120)
     p.add_argument("--seed", type=int, default=20261)
