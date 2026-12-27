@@ -173,6 +173,40 @@ def _train_one(
     p_all = mx.array(data["p"])
     wp_all = mx.array(data["wp"])
     ev_all = symlog_mx(mx.array(data["ev"]))
+    use_regret = args.regret_weight > 0.0
+    if use_regret:
+        if "dz_q" not in data:
+            raise ValueError("Dataset does not contain 'dz_q' array required by --regret-weight")
+        dq_np = data["dz_q"].astype(np.float32)
+        av_np = data["av"]
+        has_reg_np = data["has_regret"] if "has_regret" in data else np.ones(n, dtype=bool)
+        q_max = np.where(av_np, dq_np, -1e9).max(axis=1, keepdims=True)
+        reg_np = np.where(av_np & has_reg_np[:, None], np.clip(q_max - dq_np, 0.0, float(args.regret_clip)), 0.0).astype(np.float16)
+        reg_all = mx.array(reg_np)
+        has_reg_all = mx.array(has_reg_np)
+        n_reg_states = int(has_reg_np.sum())
+        n_reg_acts = int((av_np & has_reg_np[:, None]).sum())
+        mean_r = float(reg_np.sum(dtype=np.float64) / max(1, n_reg_acts))
+        print(
+            f"  [Regret] lambda={args.regret_weight:.3f} clip={args.regret_clip:.2f} | "
+            f"active={n_reg_states:,}/{n:,} ({100*n_reg_states/n:.1f}%) | mean_action_regret={mean_r:.3f}",
+            flush=True,
+        )
+        del dq_np, reg_np
+    else:
+        reg_all = None
+        has_reg_all = None
+    use_sw = abs(args.landlord_weight - 1.0) > 1e-6
+    if use_sw:
+        if "seat" not in data:
+            raise ValueError("Dataset does not contain 'seat' array required by --landlord-weight")
+        sw_np = np.where(data["seat"] == 0, float(args.landlord_weight), 1.0).astype(np.float32)
+        l_share = float(sw_np[data["seat"] == 0].sum() / sw_np.sum())
+        sw_np /= float(sw_np.mean())
+        sw_all = mx.array(sw_np)
+        print(f"  [RoleWeight] w_L={args.landlord_weight:.2f} (norm mean=1.0) -> effective L={100*l_share:.1f}% / P={100*(1-l_share):.1f}%", flush=True)
+    else:
+        sw_all = None
 
     spec = _parse_buckets(args.buckets) if args.bucketed else None
     bucket_lists = None
@@ -186,12 +220,16 @@ def _train_one(
         total_steps = args.epochs * sum(len(bl) // args.batch_size for bl in bucket_lists)
     else:
         total_steps = args.epochs * (n_tr // args.batch_size)
+    max_act_cap = int(a_all.shape[1])
+    # Drop large numpy buffers once copied to MLX unified memory.
+    for _k in ("s", "h", "a", "r", "p", "dz_q", "has_regret"):
+        data.pop(_k, None)
 
     lr0 = args.lr * (64.0 / d_model) ** 0.25
     lr_sched = optim.cosine_decay(lr0, max(1, total_steps), end=lr0 * 0.05)
     opt = optim.AdamW(learning_rate=lr_sched, weight_decay=1e-4)
 
-    def loss_fn(m: MlxDouLoopNet, s, h, hv, a, av, r, p, wp, ev):
+    def loss_fn(m: MlxDouLoopNet, s, h, hv, a, av, r, p, wp, ev, sw, reg, hreg):
         logits, wp_logit, ev_pred = m(
             s.astype(mx.bfloat16), h.astype(mx.bfloat16), a.astype(mx.bfloat16), r.astype(mx.bfloat16),
             hv, av, num_loops=loops,
@@ -199,11 +237,26 @@ def _train_one(
         lf = logits.astype(mx.float32)
         lp = lf - mx.logsumexp(lf, axis=-1, keepdims=True)
         pf = p.astype(mx.float32)
-        pol_loss = -mx.sum(mx.where(av, pf * lp, 0.0), axis=-1).mean()
+        pol_per = -mx.sum(mx.where(av, pf * lp, 0.0), axis=-1)
+        if reg is not None:
+            pi = mx.exp(lp)
+            reg_per = mx.sum(mx.where(av, pi * reg.astype(mx.float32), 0.0), axis=-1)
+            if hreg is not None:
+                reg_per = reg_per * hreg.astype(mx.float32)
+            pol_per = pol_per + float(args.regret_weight) * reg_per
         wpf = wp_logit.astype(mx.float32)
         # Stable BCE with logits
-        wp_loss = (mx.maximum(wpf, 0.0) - wpf * wp + mx.log1p(mx.exp(-mx.abs(wpf)))).mean()
-        ev_loss = mx.mean((ev_pred.astype(mx.float32) - ev) ** 2)
+        wp_per = mx.maximum(wpf, 0.0) - wpf * wp + mx.log1p(mx.exp(-mx.abs(wpf)))
+        ev_per = (ev_pred.astype(mx.float32) - ev) ** 2
+        if sw is not None:
+            w = sw.astype(mx.float32)
+            pol_loss = (pol_per * w).mean()
+            wp_loss = (wp_per * w).mean()
+            ev_loss = (ev_per * w).mean()
+        else:
+            pol_loss = pol_per.mean()
+            wp_loss = wp_per.mean()
+            ev_loss = ev_per.mean()
         return pol_loss + 0.30 * wp_loss + 0.20 * ev_loss, (pol_loss, wp_loss, ev_loss)
 
     from functools import partial
@@ -224,9 +277,12 @@ def _train_one(
             a_sl = a_all[bi, :m_cap, :]
             av_sl = av_all[bi, :m_cap]
             p_sl = p_all[bi, :m_cap]
+            sw_sl = sw_all[bi] if sw_all is not None else None
+            reg_sl = reg_all[bi, :m_cap] if reg_all is not None else None
+            hreg_sl = has_reg_all[bi] if has_reg_all is not None else None
             (loss, aux), grads = nn.value_and_grad(model, loss_fn)(
                 model, s_all[bi], h_sl, hv_sl, a_sl, av_sl,
-                r_all[bi], p_sl, wp_all[bi], ev_all[bi],
+                r_all[bi], p_sl, wp_all[bi], ev_all[bi], sw_sl, reg_sl, hreg_sl,
             )
             grads, _ = optim.clip_grad_norm(grads, 1.0)
             opt.update(model, grads)
@@ -235,7 +291,7 @@ def _train_one(
         compiled_steps[(h_cap, m_cap)] = _step
         return _step
 
-    full_cap = (args.max_hist, int(data["a"].shape[1]))
+    full_cap = (args.max_hist, max_act_cap)
     t_start = time.time()
     for ep in range(1, args.epochs + 1):
         t_ep = time.time()
@@ -338,6 +394,9 @@ def main() -> None:
     p.add_argument("--loops", type=int, default=3, help="Number of shared-core loop iterations")
     p.add_argument("--tag", default="", help="Optional custom output tag prefix (single size only)")
     p.add_argument("--seat-filter", type=int, default=-1, help="-1=all seats, 0=landlord only, 12=peasant only")
+    p.add_argument("--landlord-weight", type=float, default=1.0, help="Relative loss weight for seat==0 (normalized to mean 1.0)")
+    p.add_argument("--regret-weight", type=float, default=0.0, help="Weight on E_pi[clip(max(dz_q)-dz_q, 0, clip)] cardinal regret loss")
+    p.add_argument("--regret-clip", type=float, default=3.0, help="Max ADP regret clip per action")
     p.add_argument("--cond-dim", type=int, default=0, help="AdaLN condition bottleneck dim (0 = d_model)")
     p.add_argument("--semantic-tokens", action="store_true", help="Split 182-dim s_vec into 5 semantic tokens")
     p.add_argument("--act-loops", type=int, default=1, help="Shared-weight loop count inside CrossActionBlock")
@@ -346,20 +405,60 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=20261)
     args = p.parse_args()
 
+    # Pre-allocated memory-safe float16 cast for large merged datasets (cuts 120K RAM from ~55GB -> ~15GB!)
+    cast_f16 = {"s", "h", "a", "r", "p", "dz_q"}
+    drop_keys = {"pdc_logits", "mode"} if args.regret_weight > 0.0 else {"pdc_logits", "dz_q", "mode"}
     t0 = time.time()
     cache_paths = [s.strip() for s in args.cache.split(",") if s.strip()]
     if len(cache_paths) == 1:
         z = np.load(cache_paths[0])
-        data = {k: z[k] for k in z.files}
+        data = {}
+        for k in z.files:
+            if k in drop_keys:
+                continue
+            arr = z[k]
+            if k in cast_f16 and arr.dtype != np.float16:
+                arr = arr.astype(np.float16)
+            data[k] = arr
     else:
-        parts = []
+        # First pass: inspect shapes without holding all raw fp32 parts in memory at once.
+        counts = []
+        meta = {}
+        common_keys = None
+        any_has_dz = False
         for cp in cache_paths:
+            z = np.load(cp, mmap_mode="r")
+            has_dz = "dz_q" in z.files
+            any_has_dz = any_has_dz or has_dz
+            keys = [k for k in z.files if k not in drop_keys and k != "dz_q"]
+            common_keys = keys if common_keys is None else [k for k in common_keys if k in keys]
+            counts.append(int(z["s"].shape[0]))
+            for k in keys:
+                if k not in meta:
+                    dt = np.float16 if k in cast_f16 else z[k].dtype
+                    meta[k] = (dt, z[k].shape[1:])
+            if args.regret_weight > 0.0 and has_dz and "dz_q" not in meta:
+                meta["dz_q"] = (np.float16, z["dz_q"].shape[1:])
+        total_n = sum(counts)
+        data = {k: np.empty((total_n, *meta[k][1]), dtype=meta[k][0]) for k in common_keys}
+        if args.regret_weight > 0.0 and any_has_dz:
+            data["dz_q"] = np.zeros((total_n, *meta["dz_q"][1]), dtype=np.float16)
+            data["has_regret"] = np.zeros((total_n,), dtype=bool)
+        cur = 0
+        for cp, cnt in zip(cache_paths, counts):
             z = np.load(cp)
-            parts.append({k: z[k] for k in z.files})
-            print(f"[Cache] Loaded part {cp}: {parts[-1]['s'].shape[0]:,} states", flush=True)
-        keys = parts[0].keys()
-        data = {k: np.concatenate([pt[k] for pt in parts], axis=0) for k in keys}
-        del parts
+            for k in common_keys:
+                arr = z[k]
+                if k in cast_f16 and arr.dtype != np.float16:
+                    data[k][cur : cur + cnt] = arr.astype(np.float16)
+                else:
+                    data[k][cur : cur + cnt] = arr
+            if args.regret_weight > 0.0 and any_has_dz and "dz_q" in z.files:
+                data["dz_q"][cur : cur + cnt] = z["dz_q"].astype(np.float16)
+                data["has_regret"][cur : cur + cnt] = True
+            del z
+            cur += cnt
+            print(f"[Cache] Loaded part {cp}: {cnt:,} states (fp16-safe)", flush=True)
     if args.seat_filter >= 0:
         if "seat" not in data:
             raise ValueError("Dataset does not contain 'seat' array required by --seat-filter")
