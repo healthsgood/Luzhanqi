@@ -310,6 +310,7 @@ def main() -> None:
     p.add_argument("--ent-coef-start", type=float, default=0.025)
     p.add_argument("--ent-coef-end", type=float, default=0.008)
     p.add_argument("--vf-coef", type=float, default=0.35)
+    p.add_argument("--kl-ref-coef", type=float, default=0.0, help=">0 adds frozen KL(pi || pi_ref) anchor to --init-npz (recommended 0.02-0.05 for RL-from-distill)")
     p.add_argument("--belief-coef", type=float, default=0.0, help=">0 enables training-only belief head (0=off)")
     p.add_argument("--belief-mode", choices=("auto", "basic6", "full30"), default="auto", help="auto: full30 for v3, basic6 for v2")
     p.add_argument("--adp-w", type=float, default=0.5, help="Blend between Win (1-adp_w) and clipped ADP/2 (adp_w)")
@@ -362,6 +363,18 @@ def main() -> None:
         _sync_bf16(amp_shell, model)
         _sync_bf16(roll_actor, model.core)
 
+    # Separate frozen reference actor for optional KL-anchored PPO (RLHF / RL-from-distill).
+    use_kl_ref = args.kl_ref_coef > 0.0
+    if use_kl_ref and not args.init_npz:
+        raise ValueError("--kl-ref-coef > 0 requires --init-npz as reference policy.")
+    ref_actor = build_actor_core(zcfg, use_fused_msl=args.fused_msl) if use_kl_ref else None
+    if ref_actor is not None:
+        if use_amp:
+            _sync_bf16(ref_actor, model.core)
+        else:
+            ref_actor.update(model.core.parameters())
+            mx.eval(ref_actor.state)
+
     # Separate snapshot opponent net (single representative per iter -> zero batch fragmentation!).
     opp_model = build_actor_core(zcfg, use_fused_msl=args.fused_msl)
     if use_amp:
@@ -401,7 +414,7 @@ def main() -> None:
         f"arch={zcfg.num_prelude}+{zcfg.num_loop_blocks}x{loops}+{zcfg.num_postlude} "
         f"| Params={n_params:,} (INT8≈{n_params/1024:.0f} KB) | init={'0-start' if not args.init_npz else args.init_npz} "
         f"| envB={args.env_batch} thr={args.threads} maxA={max_actions} amp={'bf16' if use_amp else 'fp32'} critic={args.critic_type} open_p={env_open_prob} "
-        f"belief={args.belief_coef}({belief_mode}) lg={args.league_prob:.2f} wtm={weak_tm_prob:.2f} spring={args.spring_double} "
+        f"belief={args.belief_coef}({belief_mode}) kl_ref={args.kl_ref_coef:.3f} adp_w={args.adp_w:.2f} lg={args.league_prob:.2f} wtm={weak_tm_prob:.2f} spring={args.spring_double} "
         f"raw_only={args.raw_only} | MLX={mx.default_device()}",
         flush=True,
     )
@@ -507,13 +520,24 @@ def main() -> None:
         kl = mx.mean(old_lp - new_lp)
         clip_frac = mx.mean((mx.abs(ratio - 1.0) > args.clip_eps).astype(mx.float32))
         total = pol_loss + args.vf_coef * vf_loss + 0.15 * wp_loss - ent_c_mx * ent
+        if ref_actor is not None:
+            ref_lg, _, _ = ref_actor(
+                s.astype(mx.bfloat16), h.astype(mx.bfloat16), a.astype(mx.bfloat16), r.astype(mx.bfloat16),
+                hv, av, num_loops=loops,
+            )
+            rlf = mx.stop_gradient(ref_lg.astype(mx.float32))
+            ref_lpr = rlf - mx.logsumexp(rlf, axis=-1, keepdims=True)
+            kl_ref = mx.sum(mx.where(av, pi * (lpr - ref_lpr), 0.0), axis=-1).mean()
+            total = total + args.kl_ref_coef * kl_ref
+        else:
+            kl_ref = mx.array(0.0, dtype=mx.float32)
         if m.use_belief_head and blg is not None:
             b_loss, blind_frac = _compute_belief_loss_mx(blg, belief_t, s, feat_ver, belief_mode)
             total = total + args.belief_coef * b_loss
         else:
             b_loss = mx.array(0.0, dtype=mx.float32)
             blind_frac = mx.array(0.0, dtype=mx.float32)
-        return total, (pol_loss, vf_loss, ent, kl, clip_frac, b_loss, blind_frac)
+        return total, (pol_loss, vf_loss, ent, kl, clip_frac, b_loss, blind_frac, kl_ref)
 
     def amp_loss_fn(params_fp32, s, h, hv, a, av, r, act, old_lp, ret, wpt, adv, belief_t, od_t, ent_c_mx):
         amp_shell.update(tree_map(_to_bf16, params_fp32))
@@ -723,7 +747,7 @@ def main() -> None:
             np.stack([hv_np.sum(axis=1), av_np.sum(axis=1)], axis=1),
             train_spec,
         )
-        pl_s = vf_s = ent_s = kl_s = cf_s = bf_s = bl_s = 0.0
+        pl_s = vf_s = ent_s = kl_s = cf_s = bf_s = bl_s = kr_s = 0.0
         n_steps = 0
         for _ep in range(args.ppo_epochs):
             for _bid, (hc, mc), bi_np in iter_bucket_batches(rel_lists, train_spec, args.train_batch, rng, drop_last=False):
@@ -754,6 +778,7 @@ def main() -> None:
                 cf_s += float(aux[4].item())
                 bf_s += float(aux[5].item())
                 bl_s += float(aux[6].item())
+                kr_s += float(aux[7].item())
                 n_steps += 1
         dt_tr = time.time() - t_tr
         if use_amp and n_steps > 0:
@@ -763,11 +788,12 @@ def main() -> None:
 
         if it == 1 or it % 5 == 0 or it == args.iters:
             b_str = f" bel={bf_s/max(1,n_steps):.3f}({100*bl_s/max(1,n_steps):.0f}%bl)" if zcfg.use_belief_head else ""
+            kr_str = f" kr={kr_s/max(1,n_steps):.4f}" if use_kl_ref else ""
             lg_str = f" lg={lg_mode}" if use_league else ""
             print(
                 f"[RL0 {it:04d}/{args.iters}] roll={dt_roll:.2f}s ({games_it}g/{n_pos}p/{roll_steps}st, L={100*l_wins/games_it:.1f}%, sp={spring_cnt}, bm={bomb_sum/games_it:.2f}{lg_str}) "
                 f"| tr={dt_tr:.2f}s ({n_steps}st) | pol={pl_s/max(1,n_steps):+.4f} vf={vf_s/max(1,n_steps):.4f} "
-                f"ent={ent_s/max(1,n_steps):.3f} kl={kl_s/max(1,n_steps):+.4f} clip={cf_s/max(1,n_steps):.2f}{b_str} "
+                f"ent={ent_s/max(1,n_steps):.3f} kl={kl_s/max(1,n_steps):+.4f} clip={cf_s/max(1,n_steps):.2f}{b_str}{kr_str} "
                 f"| {it_gh:,.0f} g/h (avg {g_per_h:,.0f})",
                 flush=True,
             )
