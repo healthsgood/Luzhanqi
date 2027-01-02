@@ -1,20 +1,3 @@
-import {
-  BufferGeometry,
-  CanvasTexture,
-  Color,
-  Group,
-  Mesh,
-  MeshBasicMaterial,
-  NoToneMapping,
-  PlaneGeometry,
-  Raycaster,
-  RingGeometry,
-  Scene,
-  Texture,
-  Vector2,
-  Vector3
-} from 'three';
-import { WebGPURenderer } from 'three/webgpu';
 import { JunqiAudioManager } from '../audio/junqiAudio';
 import {
   createDrawNegotiationState,
@@ -33,6 +16,7 @@ import { BoardGraph } from '../core/boardGraph';
 import {
   ActionType,
   CombatOutcome,
+  EdgeType,
   EndReason,
   GamePhase,
   NodeType,
@@ -42,10 +26,17 @@ import {
   Side
 } from '../core/enums';
 import { JunqiGameEngine } from '../core/junqiEngine';
-import { BattleEvent, flipAction, GameRulesConfig, MatchStats, moveAction, MoveAction, PieceViewState } from '../core/types';
+import {
+  BattleEvent,
+  flipAction,
+  GameRulesConfig,
+  MatchStats,
+  moveAction,
+  MoveAction,
+  PieceViewState
+} from '../core/types';
 import { AIWorkerRequest, AIWorkerResponse } from '../workers/ai.worker';
-import { BOARD_LAYOUT, getNodeWorldPos, getPaperHeightAt } from './boardLayout';
-import { CameraViewMode, FixedCameraRig } from './cameraRig';
+import { BOARD_LAYOUT, getNodeWorldPos, worldToPaperCanvas } from './boardLayout';
 import {
   loadDifficultyTier,
   loadLastMove,
@@ -56,17 +47,8 @@ import {
   saveMatch,
   saveRules
 } from './persistence';
-import { SpecialEffectsManager } from './specialEffects';
-import {
-  buildFoldedPaperBoard,
-  createChamferedPieceBodyGeometry,
-  createSharedHitboxGeometry,
-  createSharedPiecePlateGeometry
-} from './meshBuilders';
-import {
-  createPaperBoardTextures,
-  PieceTextureCache
-} from './proceduralTextures';
+
+export type CameraViewMode = 'menu' | 'play';
 
 export interface SceneGameState {
   viewMode: CameraViewMode;
@@ -95,122 +77,95 @@ export interface RankCardInfo {
   label: string;
 }
 
-interface VisualPiece {
-  pieceId: number;
+interface PulseEffect {
   nodeIndex: number;
-  isRevealed: boolean;
-  visibleSide: Side | null;
-  visibleRank: PieceRank | null;
-  root: Group;
-  pivot: Group;
-  frontPlate: Mesh;
-  baseY: number;
-  // Flip animation
-  isFlipping: boolean;
-  flipProgress: number;
-  flipFrom: number;
-  flipTo: number;
-  // Path move animation
-  isMoving: boolean;
-  moveProgress: number;
-  moveDuration: number;
-  moveWaypoints: Vector3[];
-  // Selection lift state
-  isSelected: boolean;
-  liftAmount: number;
-  // Destruction / knock-off physics animation
-  isRemoving: boolean;
-  removeProgress: number;
-  removeVel: Vector3;
-  removeSpin: Vector3;
-  // Victory bounce / impact pop
-  popTimer: number;
+  color: string;
+  age: number;
+  duration: number;
+  maxScale: number;
+  doubleRing: boolean;
 }
 
-interface PulseBurst {
-  mesh: Mesh;
-  progress: number;
+const SKY_BLUE_BG = '#96d1f1';
+const BOARD_FRAME_OUTER = '#594d3b';
+const BOARD_FRAME_FILL = '#8c7f64';
+const BOARD_FRAME_INNER = '#695a47';
+const BOARD_BG = '#c7b186';
+const PIECE_RED_BG = '#c91e18';
+const PIECE_BLUE_BG = '#1452b8';
+const PIECE_BACK_BG = '#799b2e'; // rgb(121, 155, 46)
+const PIECE_BACK_BORDER = '#5c7722';
+
+function hash2D(x: number, y: number): number {
+  const n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+  return n - Math.floor(n);
 }
 
-function easeOutBackGentle(t: number): number {
-  const c1 = 0.8;
-  const c3 = c1 + 1;
-  return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
-}
-
-function easeInOutCubic(t: number): number {
-  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
-}
-
+/**
+ * Pure 2D HTML5 Canvas Junqi controller.
+ * - Zero Three.js / WebGPU dependency.
+ * - Zero intro/menu transition, zero flip animation: instant crisp 2D rendering matching the schematic.
+ */
 export class JunqiSceneController {
   private readonly container: HTMLElement;
+  private readonly canvas: HTMLCanvasElement;
+  private readonly ctx: CanvasRenderingContext2D;
+  private readonly boardCacheCanvas: HTMLCanvasElement;
   private readonly graph = new BoardGraph();
-  private readonly engine = new JunqiGameEngine(loadSavedRules());
+  private readonly engine: JunqiGameEngine;
   private readonly audio = new JunqiAudioManager();
-  private readonly scene = new Scene();
-  private readonly fx: SpecialEffectsManager;
-  private readonly cameraRig: FixedCameraRig;
   private readonly liteMode: boolean;
-  private aiModelName: string | null = null;
-  private aiBackend: string | null = null;
-  private aiModelError: string | null = null;
-  private readonly recentAiMoves: string[] = [];
-  private lastFocusNode: number | null = null;
-  private shakeIntensity = 0;
-  private shakeRemaining = 0;
-  private readonly raycaster = new Raycaster();
-  private readonly pointerNDC = new Vector2();
 
-  private renderer: WebGPURenderer | null = null;
   private aiWorker: Worker | null = null;
   private workerRequestSeq = 0;
   private pendingAiReqId: number | null = null;
   private pendingDrawReqId: number | null = null;
   private aiTimer: number | null = null;
+  private aiModelName: string | null = null;
+  private aiBackend: string | null = null;
+  private aiModelError: string | null = null;
   private difficultyTier: DifficultyTierId = loadDifficultyTier();
+  private readonly recentAiMoves: string[] = [];
+  private lastFocusNode: number | null = null;
   private drawState: DrawNegotiationState = createDrawNegotiationState();
   private pendingAiDrawOffer = false;
   private lastAiEval: number | null = null;
 
-  private readonly pieceTextureCache = new PieceTextureCache();
-  private readonly paperTextures = createPaperBoardTextures(this.graph);
-  private readonly loadedTextures: Texture[] = [];
-  private readonly sharedGeometries: BufferGeometry[] = [];
-  private readonly sharedMaterials: MeshBasicMaterial[] = [];
-  private readonly frontMatCache = new Map<string, MeshBasicMaterial>();
-
-  private readonly pieceBodyGeo: BufferGeometry;
-  private readonly piecePlateGeo: PlaneGeometry;
-  private readonly pieceHitboxGeo: BufferGeometry;
-  private readonly pieceBodyMat: MeshBasicMaterial;
-  private readonly pieceBackMat: MeshBasicMaterial;
-  private readonly hitboxMat: MeshBasicMaterial;
-  private readonly burstGeo: RingGeometry;
-
-  // Interactive board pieces & node hitboxes
-  private readonly piecesGroup = new Group();
-  private readonly lastMoveGroup = new Group();
-  private readonly visualPieces = new Map<number, VisualPiece>();
-  private readonly removingPieces: VisualPiece[] = [];
-  private readonly nodeHitboxes: Mesh[] = [];
-  private readonly nodeMarkers = new Map<number, Mesh>();
-  private readonly attackMarkers = new Map<number, Mesh>();
-  private readonly selectedRing: Mesh;
-  private readonly bursts: PulseBurst[] = [];
-
+  private viewMode: CameraViewMode = 'play';
   private selectedNode: number | null = null;
   private legalTargetsForSelected = new Set<number>();
+  private lastMoveEvent: BattleEvent | null = null;
+  private projectedCache: PieceViewState[] = [];
   private isAiThinking = false;
-  private isAnimatingAction = false;
   private lastToast = '';
+
+  // Brief non-blocking 2D ring pulses (only runs rAF while non-empty)
+  private readonly pulses: PulseEffect[] = [];
+  private rafId: number | null = null;
+  private lastFrameTime = 0;
+
+  // Layout geometry in CSS pixels & zero-alloc caches
+  private viewW = 1;
+  private viewH = 1;
+  private dpr = 1;
+  private boardX = 0;
+  private boardY = 0;
+  private boardW = 100;
+  private boardH = 155;
+  private boardScale = 1;
+  private boardCacheKey = '';
+  private pieceCacheKey = '';
+  private canvasRectLeft = 0;
+  private canvasRectTop = 0;
+  private readonly nodeScreenX = new Float32Array(BoardGraph.NODE_COUNT);
+  private readonly nodeScreenY = new Float32Array(BoardGraph.NODE_COUNT);
+  private readonly pieceSpriteCache = new Map<string, HTMLCanvasElement>();
 
   // Long-press state for elder-friendly Rank Card
   private pressTimer: number | null = null;
   private pressStartPos = { x: 0, y: 0 };
   private pressDidLongTrigger = false;
 
-  private rafId: number | null = null;
-  private lastTime = 0;
   private disposed = false;
 
   private onStateChange?: (state: SceneGameState) => void;
@@ -237,197 +192,75 @@ export class JunqiSceneController {
     this.onRankCard = callbacks?.onRankCard;
     this.onToast = callbacks?.onToast;
 
-    const w = container.clientWidth || window.innerWidth;
-    const h = container.clientHeight || window.innerHeight;
-    this.cameraRig = new FixedCameraRig(w, h);
-    if (this.liteMode) {
-      this.cameraRig.setViewMode('play', true);
+    this.engine = new JunqiGameEngine(loadSavedRules());
+
+    const canvas = document.createElement('canvas');
+    canvas.style.display = 'block';
+    canvas.style.width = '100%';
+    canvas.style.height = '100%';
+    canvas.style.touchAction = 'none';
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('2D canvas context unavailable');
     }
-
-    // Pure solid sky-blue background matching tmp/背景和底盘示意图png.png (no 3D sweep, no weather)
-    this.scene.background = new Color(0x96d1f1);
-    this.scene.fog = null;
-
-    // Flat unlit board matching the schematic
-    this.scene.add(buildFoldedPaperBoard(this.paperTextures));
-    this.scene.add(this.piecesGroup);
-    this.scene.add(this.lastMoveGroup);
-    this.fx = new SpecialEffectsManager(this.scene);
-
-    // Shared piece geometries & materials (Safari-safe <= 25 textures)
-    this.pieceBodyGeo = createChamferedPieceBodyGeometry();
-    this.piecePlateGeo = createSharedPiecePlateGeometry();
-    this.pieceHitboxGeo = createSharedHitboxGeometry();
-    this.burstGeo = new RingGeometry(0.18, 0.42, 24);
-    this.burstGeo.rotateX(-Math.PI * 0.5);
-    this.sharedGeometries.push(this.pieceBodyGeo, this.piecePlateGeo, this.pieceHitboxGeo, this.burstGeo);
-
-    this.pieceBodyMat = new MeshBasicMaterial({ color: 0x5c7722 });
-    this.pieceBackMat = new MeshBasicMaterial({
-      map: this.pieceTextureCache.getBackTexture()
-    });
-    this.hitboxMat = new MeshBasicMaterial({
-      transparent: true,
-      opacity: 0,
-      depthWrite: false,
-      colorWrite: false
-    });
-    this.sharedMaterials.push(this.pieceBodyMat, this.pieceBackMat, this.hitboxMat);
-
-    // Soft rectangular selection glow matching the active side's exact last-move path color
-    const selGeo = new PlaneGeometry(BOARD_LAYOUT.pieceWidth + 0.26, BOARD_LAYOUT.pieceDepth + 0.24);
-    selGeo.rotateX(-Math.PI * 0.5);
-    const selTexCanvas = document.createElement('canvas');
-    selTexCanvas.width = 128;
-    selTexCanvas.height = 96;
-    const sctx = selTexCanvas.getContext('2d')!;
-    const sg = sctx.createRadialGradient(64, 48, 20, 64, 48, 60);
-    sg.addColorStop(0, 'rgba(255,255,255,0.68)');
-    sg.addColorStop(0.65, 'rgba(255,255,255,0.42)');
-    sg.addColorStop(1, 'rgba(255,255,255,0)');
-    sctx.fillStyle = sg;
-    sctx.fillRect(0, 0, 128, 96);
-    const selTex = new CanvasTexture(selTexCanvas);
-    this.loadedTextures.push(selTex);
-    this.sharedGeometries.push(selGeo);
-    const selMat = new MeshBasicMaterial({
-      color: 0xd43828,
-      map: selTex,
-      transparent: true,
-      opacity: 0.78,
-      depthWrite: false
-    });
-    this.sharedMaterials.push(selMat);
-    this.selectedRing = new Mesh(selGeo, selMat);
-    this.selectedRing.visible = false;
-    this.scene.add(this.selectedRing);
-
-    // Subtle sage dot for empty legal moves & muted crimson halo for capturable enemy pieces
-    const dotGeo = new PlaneGeometry(0.46, 0.46);
-    dotGeo.rotateX(-Math.PI * 0.5);
-    const dotCanvas = document.createElement('canvas');
-    dotCanvas.width = 64;
-    dotCanvas.height = 64;
-    const dctx = dotCanvas.getContext('2d')!;
-    const dg = dctx.createRadialGradient(32, 32, 6, 32, 32, 26);
-    dg.addColorStop(0, 'rgba(46,125,50,0.88)');
-    dg.addColorStop(0.55, 'rgba(46,125,50,0.55)');
-    dg.addColorStop(1, 'rgba(46,125,50,0)');
-    dctx.fillStyle = dg;
-    dctx.fillRect(0, 0, 64, 64);
-    const dotTex = new CanvasTexture(dotCanvas);
-    this.loadedTextures.push(dotTex);
-    const markerMat = new MeshBasicMaterial({ map: dotTex, transparent: true, depthWrite: false });
-
-    const atkGeo = new PlaneGeometry(BOARD_LAYOUT.pieceWidth + 0.18, BOARD_LAYOUT.pieceDepth + 0.18);
-    atkGeo.rotateX(-Math.PI * 0.5);
-    const atkMat = new MeshBasicMaterial({ color: 0xc62828, transparent: true, opacity: 0.36, depthWrite: false });
-
-    this.sharedGeometries.push(dotGeo, atkGeo);
-    this.sharedMaterials.push(markerMat, atkMat);
-
-    for (let i = 0; i < BoardGraph.NODE_COUNT; i++) {
-      const pos = getNodeWorldPos(i);
-      const y = getPaperHeightAt(pos.x, pos.z);
-
-      const hb = new Mesh(this.pieceHitboxGeo, this.hitboxMat);
-      hb.position.set(pos.x, y + 0.16, pos.z);
-      hb.userData.nodeIndex = i;
-      this.scene.add(hb);
-      this.nodeHitboxes.push(hb);
-
-      const marker = new Mesh(dotGeo, markerMat);
-      marker.position.set(pos.x, y + 0.016, pos.z);
-      marker.visible = false;
-      this.scene.add(marker);
-      this.nodeMarkers.set(i, marker);
-
-      const atkMarker = new Mesh(atkGeo, atkMat);
-      atkMarker.position.set(pos.x, y + 0.018, pos.z);
-      atkMarker.visible = false;
-      this.scene.add(atkMarker);
-      this.attackMarkers.set(i, atkMarker);
-    }
-
-    // Initialize Web Worker for off-main-thread AI search
-    this.initAIWorker();
+    this.canvas = canvas;
+    this.ctx = ctx;
+    this.boardCacheCanvas = document.createElement('canvas');
 
     // Restore saved in-progress match & last move route if available
     const saved = loadSavedMatch();
     if (saved) {
       this.engine.importSnapshot(saved);
-      const lastMove = loadLastMove();
-      if (lastMove) {
-        this.showLastMoveIndicator(lastMove);
-      }
+      this.lastMoveEvent = loadLastMove();
     } else {
       this.engine.startNewRandomGame();
       saveMatch(this.engine.exportSnapshot());
       saveLastMove(null);
     }
-    this.rebuildBoardVisuals();
+
+    this.refreshProjectedBoard();
+    this.initAIWorker();
   }
 
   async init(): Promise<void> {
     if (this.disposed) return;
-
-    const renderer = new WebGPURenderer({
-      antialias: true,
-      powerPreference: 'high-performance'
-    });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.setSize(this.container.clientWidth || window.innerWidth, this.container.clientHeight || window.innerHeight);
-    renderer.toneMapping = NoToneMapping;
-    renderer.toneMappingExposure = 1.0;
-    renderer.shadowMap.enabled = false;
-
-    await renderer.init();
-    if (this.disposed) {
-      renderer.dispose();
-      return;
-    }
-
-    this.renderer = renderer;
-    renderer.domElement.style.display = 'block';
-    renderer.domElement.style.width = '100%';
-    renderer.domElement.style.height = '100%';
-    renderer.domElement.style.touchAction = 'none';
-    this.container.appendChild(renderer.domElement);
-
+    this.container.appendChild(this.canvas);
     window.addEventListener('resize', this.boundResize);
-    renderer.domElement.addEventListener('pointerdown', this.boundPointerDown);
+    this.canvas.addEventListener('pointerdown', this.boundPointerDown);
     window.addEventListener('pointermove', this.boundPointerMove);
     window.addEventListener('pointerup', this.boundPointerUp);
     window.addEventListener('pointercancel', this.boundPointerUp);
 
+    this.handleResize();
     this.emitState();
 
-    // Warm up GPU pipelines & upload paper/piece textures ONCE during init (before Menu interaction!)
-    // Eliminates the first-frame hitch/stutter when the user clicks "开始游戏" to look down at the board!
-    const prevPos = this.cameraRig.camera.position.clone();
-    const prevQuat = this.cameraRig.camera.quaternion.clone();
-    this.cameraRig.camera.position.set(0, 18, 0.01);
-    this.cameraRig.camera.lookAt(0, 0, 0);
-    renderer.render(this.scene, this.cameraRig.camera);
-    this.cameraRig.camera.position.copy(prevPos);
-    this.cameraRig.camera.quaternion.copy(prevQuat);
-
-    this.lastTime = performance.now();
-    this.loop(this.lastTime);
+    // If resumed mid-match on AI's turn and model is already loaded, trigger AI right away
+    if (
+      this.engine.rules.isPvE &&
+      this.engine.phase === GamePhase.Playing &&
+      this.engine.currentTurn === PlayerSlot.Player1 &&
+      this.aiModelName &&
+      !this.isAiThinking
+    ) {
+      this.scheduleAIMove();
+    }
   }
 
   // --- Public UI Controls ---
 
   setViewMode(mode: CameraViewMode): void {
     this.audio.unlock();
-    if (mode === 'menu') {
-      this.cancelPendingAI();
-    }
-    this.cameraRig.setViewMode(mode);
+    this.viewMode = mode;
     this.clearSelection();
     this.emitState();
-    // If resumed mid-match on AI's turn, kick off AI move automatically
-    if (mode === 'play' && this.engine.rules.isPvE && this.engine.phase === GamePhase.Playing && this.engine.currentTurn === PlayerSlot.Player1 && !this.isAiThinking) {
+    this.render();
+    if (
+      mode === 'play' &&
+      this.engine.rules.isPvE &&
+      this.engine.phase === GamePhase.Playing &&
+      this.engine.currentTurn === PlayerSlot.Player1 &&
+      !this.isAiThinking
+    ) {
       this.scheduleAIMove();
     }
   }
@@ -435,17 +268,16 @@ export class JunqiSceneController {
   startNewGame(): void {
     this.audio.unlock();
     this.cancelPendingAI();
-    this.isAnimatingAction = false;
     this.clearSelection();
-    this.fx.clearAll();
-    this.clearLastMoveIndicator();
-    this.cameraRig.setDramaticTilt(false);
+    this.pulses.length = 0;
+    this.lastMoveEvent = null;
     this.resetMatchLearningCounters();
     this.engine.startNewRandomGame();
+    this.refreshProjectedBoard();
     saveMatch(this.engine.exportSnapshot());
     saveLastMove(null);
-    this.rebuildBoardVisuals();
     this.emitState();
+    this.render();
   }
 
   setDifficultyTier(tier: DifficultyTierId): void {
@@ -502,20 +334,20 @@ export class JunqiSceneController {
 
   undoMove(): void {
     this.audio.unlock();
-    if (this.isAiThinking || this.isAnimatingAction) return;
+    if (this.isAiThinking) return;
     if (this.engine.undo()) {
       this.pendingAiDrawOffer = false;
       this.pendingDrawReqId = null;
       this.clearSelection();
-      this.fx.clearAll();
-      this.clearLastMoveIndicator();
-      this.cameraRig.setDramaticTilt(false);
-      this.rebuildBoardVisuals();
+      this.pulses.length = 0;
+      this.lastMoveEvent = null;
+      this.refreshProjectedBoard();
       saveMatch(this.engine.exportSnapshot());
       saveLastMove(null);
       this.audio.playSelect();
       this.showToast('已悔棋');
       this.emitState();
+      this.render();
     } else {
       this.showToast('当前无法悔棋');
     }
@@ -526,9 +358,9 @@ export class JunqiSceneController {
     this.cancelPendingAI();
     this.engine.resign(PlayerSlot.Player0);
     saveMatch(this.engine.exportSnapshot());
-    this.cameraRig.setDramaticTilt(true);
     this.audio.playResult(false);
     this.emitState();
+    this.render();
   }
 
   agreeDraw(toastMessage = '双方求和'): void {
@@ -539,9 +371,9 @@ export class JunqiSceneController {
     this.drawState = createDrawNegotiationState();
     this.engine.agreeDraw();
     saveMatch(this.engine.exportSnapshot());
-    this.cameraRig.setDramaticTilt(true);
     this.showToast(toastMessage, 'draw');
     this.emitState();
+    this.render();
   }
 
   requestDraw(): void {
@@ -600,24 +432,6 @@ export class JunqiSceneController {
     this.emitState();
   }
 
-  private applyHumanDrawDecision(aiEval: number): void {
-    const tier = getDifficultyTier(this.difficultyTier);
-    const decision = evaluateHumanDrawRequest({
-      state: this.drawState,
-      tier,
-      totalSteps: this.engine.stats.totalSteps,
-      stepsSinceLastCapture: this.engine.stats.stepsSinceLastCapture,
-      aiEval
-    });
-    if (decision.accepted) {
-      this.agreeDraw(decision.toast);
-    } else {
-      this.drawState = markHumanDrawDeclined(this.drawState, this.engine.stats.totalSteps);
-      this.showToast(decision.toast, 'draw');
-      this.emitState();
-    }
-  }
-
   dispose(): void {
     this.disposed = true;
     this.cancelPendingAI();
@@ -634,31 +448,16 @@ export class JunqiSceneController {
     window.removeEventListener('pointermove', this.boundPointerMove);
     window.removeEventListener('pointerup', this.boundPointerUp);
     window.removeEventListener('pointercancel', this.boundPointerUp);
-    if (this.renderer) {
-      this.renderer.domElement.removeEventListener('pointerdown', this.boundPointerDown);
-    }
+    this.canvas.removeEventListener('pointerdown', this.boundPointerDown);
 
     this.audio.dispose();
-    this.fx.dispose();
-    this.clearLastMoveIndicator();
-    this.paperTextures.dispose();
-    this.pieceTextureCache.dispose();
 
-    for (const tex of this.loadedTextures) tex.dispose();
-    this.loadedTextures.length = 0;
+    this.boardCacheCanvas.width = 0;
+    this.boardCacheCanvas.height = 0;
+    this.clearPieceSprites();
 
-    for (const geo of this.sharedGeometries) geo.dispose();
-    this.sharedGeometries.length = 0;
-
-    for (const mat of this.sharedMaterials) mat.dispose();
-    this.sharedMaterials.length = 0;
-
-    if (this.renderer) {
-      if (this.renderer.domElement.parentNode === this.container) {
-        this.container.removeChild(this.renderer.domElement);
-      }
-      this.renderer.dispose();
-      this.renderer = null;
+    if (this.canvas.parentNode === this.container) {
+      this.container.removeChild(this.canvas);
     }
   }
 
@@ -677,7 +476,7 @@ export class JunqiSceneController {
           this.emitState();
           if (
             msg.loaded &&
-            this.cameraRig.viewMode === 'play' &&
+            this.viewMode === 'play' &&
             this.engine.rules.isPvE &&
             this.engine.phase === GamePhase.Playing &&
             this.engine.currentTurn === PlayerSlot.Player1 &&
@@ -741,7 +540,7 @@ export class JunqiSceneController {
         this.recentAiMoves.push(`${action.fromNode}->${action.toNode}`);
         if (this.recentAiMoves.length > 6) this.recentAiMoves.shift();
       }
-      this.executeActionAndAnimate(action);
+      this.executeActionInstant(action);
     } else {
       this.emitState();
     }
@@ -759,7 +558,6 @@ export class JunqiSceneController {
     this.isAiThinking = true;
     this.emitState();
 
-    // Fast response right after player's animation finishes (140ms minimal visual cadence, zero artificial waiting)
     this.aiTimer = window.setTimeout(() => {
       this.aiTimer = null;
       if (this.disposed || this.engine.phase !== GamePhase.Playing || this.engine.currentTurn !== PlayerSlot.Player1) {
@@ -784,7 +582,7 @@ export class JunqiSceneController {
         lastFocusNode: this.lastFocusNode
       };
       this.aiWorker.postMessage(req);
-    }, 140);
+    }, 100);
   }
 
   private cancelPendingAI(): void {
@@ -797,262 +595,109 @@ export class JunqiSceneController {
     this.isAiThinking = false;
   }
 
-  // --- Board Visual Sync (strictly consumes projected board state!) ---
-
-  private getFrontMat(side: Side, rank: PieceRank): MeshBasicMaterial {
-    const key = `${side}_${rank}`;
-    const existing = this.frontMatCache.get(key);
-    if (existing) return existing;
-    const mat = new MeshBasicMaterial({
-      map: this.pieceTextureCache.getFrontTexture(side, rank)
+  private applyHumanDrawDecision(aiEval: number): void {
+    const tier = getDifficultyTier(this.difficultyTier);
+    const decision = evaluateHumanDrawRequest({
+      state: this.drawState,
+      tier,
+      totalSteps: this.engine.stats.totalSteps,
+      stepsSinceLastCapture: this.engine.stats.stepsSinceLastCapture,
+      aiEval
     });
-    this.frontMatCache.set(key, mat);
-    this.sharedMaterials.push(mat);
-    return mat;
-  }
-
-  private rebuildBoardVisuals(): void {
-    while (this.piecesGroup.children.length > 0) {
-      this.piecesGroup.remove(this.piecesGroup.children[0]);
-    }
-    this.visualPieces.clear();
-    this.removingPieces.length = 0;
-
-    // Strictly read from BoardViewProjector so face-down side/rank are NEVER leaked
-    const projected: PieceViewState[] = this.engine.getProjectedBoard();
-    const halfH = BOARD_LAYOUT.pieceHeight * 0.5;
-
-    for (const cell of projected) {
-      if (!cell.isOccupied) continue;
-      const pos = getNodeWorldPos(cell.nodeIndex);
-      const paperY = getPaperHeightAt(pos.x, pos.z);
-      const baseY = paperY + halfH + 0.005;
-
-      const root = new Group();
-      root.position.set(pos.x, baseY, pos.z);
-
-      const pivot = new Group();
-      const bodyMesh = new Mesh(this.pieceBodyGeo, this.pieceBodyMat);
-      pivot.add(bodyMesh);
-
-      const frontMat =
-        cell.isRevealed && cell.visibleSide !== null && cell.visibleRank !== null
-          ? this.getFrontMat(cell.visibleSide, cell.visibleRank)
-          : this.pieceBackMat;
-
-      const frontPlate = new Mesh(this.piecePlateGeo, frontMat);
-      frontPlate.rotation.x = -Math.PI / 2;
-      frontPlate.position.y = halfH + 0.003;
-      pivot.add(frontPlate);
-
-      const backPlate = new Mesh(this.piecePlateGeo, this.pieceBackMat);
-      backPlate.rotation.x = Math.PI / 2;
-      backPlate.position.y = -halfH - 0.003;
-      pivot.add(backPlate);
-
-      pivot.rotation.x = cell.isRevealed ? 0 : Math.PI;
-      root.add(pivot);
-
-      this.piecesGroup.add(root);
-      this.visualPieces.set(cell.pieceId, {
-        pieceId: cell.pieceId,
-        nodeIndex: cell.nodeIndex,
-        isRevealed: cell.isRevealed,
-        visibleSide: cell.visibleSide,
-        visibleRank: cell.visibleRank,
-        root,
-        pivot,
-        frontPlate,
-        baseY,
-        isFlipping: false,
-        flipProgress: 1,
-        flipFrom: cell.isRevealed ? 0 : Math.PI,
-        flipTo: cell.isRevealed ? 0 : Math.PI,
-        isMoving: false,
-        moveProgress: 1,
-        moveDuration: 0.38,
-        moveWaypoints: [],
-        isSelected: false,
-        liftAmount: 0,
-        isRemoving: false,
-        removeProgress: 0,
-        removeVel: new Vector3(),
-        removeSpin: new Vector3(),
-        popTimer: 0
-      });
+    if (decision.accepted) {
+      this.agreeDraw(decision.toast);
+    } else {
+      this.drawState = markHumanDrawDeclined(this.drawState, this.engine.stats.totalSteps);
+      this.showToast(decision.toast, 'draw');
+      this.emitState();
     }
   }
 
-  private executeActionAndAnimate(action: MoveAction): void {
+  private resetMatchLearningCounters(): void {
+    this.recentAiMoves.length = 0;
+    this.drawState = createDrawNegotiationState();
+    this.pendingAiDrawOffer = false;
+    this.pendingDrawReqId = null;
+    this.lastAiEval = null;
+    this.lastFocusNode = null;
+  }
+
+  // --- Instant Game Action Execution (Zero Flip/Move Transition Animations) ---
+
+  private executeActionInstant(action: MoveAction): void {
     const evt = this.engine.tryExecuteAction(action);
     if (!evt) return;
 
     saveMatch(this.engine.exportSnapshot());
     saveLastMove(evt);
+    this.refreshProjectedBoard();
     this.lastFocusNode = evt.toNode;
     this.clearSelection();
-    this.showLastMoveIndicator(evt);
-    this.isAnimatingAction = true;
+    this.lastMoveEvent = evt;
 
     if (evt.actionType === ActionType.Flip) {
-      const vp = this.visualPieces.get(evt.attackerPieceId);
-      if (vp && evt.actorSide !== Side.None && evt.attackerRank !== null) {
-        // Assign real front face ONLY now that Core engine has revealed it
-        vp.isRevealed = true;
-        vp.visibleSide = evt.actorSide;
-        vp.visibleRank = evt.attackerRank;
-        vp.frontPlate.material = this.getFrontMat(evt.actorSide, evt.attackerRank);
-        vp.isFlipping = false;
-        vp.flipProgress = 1;
-        vp.flipFrom = 0;
-        vp.flipTo = 0;
-        vp.pivot.rotation.x = 0;
-        vp.root.position.y = vp.baseY;
-      }
-
       this.audio.playFlip();
-      if (evt.attackerRank !== null) {
-        const fp = getNodeWorldPos(evt.fromNode);
-        const fPos = new Vector3(fp.x, getPaperHeightAt(fp.x, fp.z) + 0.04, fp.z);
-        if (evt.attackerRank === PieceRank.Flag) {
-          this.fx.spawnFlagReveal(fPos, evt.actorSide);
-          this.audio.playSpecialChime();
-        } else if (evt.attackerRank === PieceRank.Bomb) {
-          this.fx.spawnDangerReveal(fPos, true);
-          this.audio.playDangerReveal(true);
-        } else if (evt.attackerRank === PieceRank.Landmine) {
-          this.fx.spawnDangerReveal(fPos, false);
-          this.audio.playDangerReveal(false);
-        } else if (evt.attackerRank === PieceRank.Commander) {
-          this.fx.spawnCommanderReveal(fPos);
-          this.audio.playCommanderReveal();
-        } else if (evt.attackerRank === PieceRank.Engineer) {
-          this.fx.spawnEngineerReveal(fPos);
-          this.audio.playEngineerReveal();
-        }
+      if (evt.attackerRank === PieceRank.Flag) {
+        this.spawnPulse(evt.fromNode, evt.actorSide === Side.Red ? '#ff5252' : '#448aff', 0.45, 1.5, true);
+        this.audio.playSpecialChime();
+      } else if (evt.attackerRank === PieceRank.Bomb) {
+        this.spawnPulse(evt.fromNode, '#ff7043', 0.42, 1.45, false);
+        this.audio.playDangerReveal(true);
+      } else if (evt.attackerRank === PieceRank.Landmine) {
+        this.spawnPulse(evt.fromNode, '#ffa726', 0.42, 1.45, false);
+        this.audio.playDangerReveal(false);
+      } else if (evt.attackerRank === PieceRank.Commander) {
+        this.spawnPulse(evt.fromNode, '#ffd54f', 0.5, 1.6, true);
+        this.audio.playCommanderReveal();
+      } else if (evt.attackerRank === PieceRank.Engineer) {
+        this.spawnPulse(evt.fromNode, '#26a69a', 0.42, 1.45, false);
+        this.audio.playEngineerReveal();
       }
-      window.setTimeout(() => this.onActionAnimComplete(evt), 80);
     } else {
-      const attackerVp = this.visualPieces.get(evt.attackerPieceId);
-      const defenderVp = evt.defenderPieceId >= 0 ? this.visualPieces.get(evt.defenderPieceId) : undefined;
-      const waypoints = evt.path.map((nodeIdx) => {
-        const p = getNodeWorldPos(nodeIdx);
-        return new Vector3(p.x, getPaperHeightAt(p.x, p.z) + BOARD_LAYOUT.pieceHeight * 0.5 + 0.005, p.z);
-      });
+      const defenderSide = evt.actorSide === Side.Red ? Side.Blue : Side.Red;
+      const mineClearedNow =
+        evt.defenderRank === PieceRank.Landmine &&
+        (evt.outcome === CombatOutcome.AttackerWins || evt.outcome === CombatOutcome.BothDestroyed);
 
-      const dur = Math.min(0.58, Math.max(0.35, 0.24 + evt.path.length * 0.075));
-      if (attackerVp && waypoints.length >= 2) {
-        attackerVp.nodeIndex = evt.toNode;
-        attackerVp.isMoving = true;
-        attackerVp.moveProgress = 0;
-        attackerVp.moveDuration = dur;
-        attackerVp.moveWaypoints = waypoints;
-        attackerVp.baseY = waypoints[waypoints.length - 1].y;
+      if (evt.outcome === CombatOutcome.AttackerWins) {
+        if (evt.defenderRank === PieceRank.Landmine) {
+          this.spawnPulse(evt.toNode, '#66bb6a', 0.42, 1.55, true);
+          this.audio.playMineDisarm();
+        } else if (evt.defenderRank === PieceRank.Flag) {
+          this.spawnPulse(evt.toNode, '#ffd54f', 0.6, 2.0, true);
+          this.audio.playFlagVictory();
+        } else {
+          this.spawnPulse(evt.toNode, '#ffffff', 0.28, 1.35, false);
+          this.audio.playCapture();
+        }
+      } else if (evt.outcome === CombatOutcome.DefenderWins) {
+        this.spawnPulse(evt.toNode, '#ef5350', 0.34, 1.4, false);
+        this.audio.playCapture();
+      } else if (evt.outcome === CombatOutcome.BothDestroyed) {
+        const isBombTrade = evt.attackerRank === PieceRank.Bomb || evt.defenderRank === PieceRank.Bomb;
+        if (isBombTrade) {
+          this.spawnPulse(evt.toNode, '#ff8f00', 0.48, 1.85, true);
+          this.audio.playExplosion();
+        } else {
+          this.spawnPulse(evt.toNode, '#ffe082', 0.36, 1.45, false);
+          this.audio.playEqualClash();
+        }
+      } else {
+        this.audio.playFlip();
       }
 
-      this.audio.playSlide(dur);
-
-      window.setTimeout(() => {
-        const tp = getNodeWorldPos(evt.toNode);
-        const fp = getNodeWorldPos(evt.fromNode);
-        const tPos = new Vector3(tp.x, getPaperHeightAt(tp.x, tp.z) + 0.08, tp.z);
-        const dir = new Vector3(tp.x - fp.x, 0, tp.z - fp.z);
-        if (dir.lengthSq() < 0.001) dir.set(0, 0, -1);
-        dir.normalize();
-        const perp = new Vector3(-dir.z, 0, dir.x);
-
-        const defenderSide = evt.actorSide === Side.Red ? Side.Blue : Side.Red;
-        const mineClearedNow =
-          evt.defenderRank === PieceRank.Landmine &&
-          (evt.outcome === CombatOutcome.AttackerWins || evt.outcome === CombatOutcome.BothDestroyed);
-
-        if (evt.outcome === CombatOutcome.AttackerWins && defenderVp) {
-          // Defender knocked tumbling along the attack vector!
-          this.knockOffPiece(
-            defenderVp,
-            new Vector3(dir.x * 4.8 + perp.x * (Math.random() - 0.5) * 1.8, 3.8, dir.z * 4.8 + perp.z * (Math.random() - 0.5) * 1.8),
-            new Vector3((Math.random() > 0.5 ? 1 : -1) * 10, (Math.random() - 0.5) * 6, (Math.random() > 0.5 ? 1 : -1) * 12)
-          );
-          if (attackerVp) attackerVp.popTimer = 0.28;
-
-          if (evt.defenderRank === PieceRank.Landmine) {
-            this.fx.spawnMineDisarm(tPos);
-            this.audio.playMineDisarm();
-          } else if (evt.defenderRank === PieceRank.Flag) {
-            this.fx.spawnVictoryFlag(tPos, evt.actorSide);
-            this.audio.playFlagVictory();
-          } else {
-            this.audio.playCapture();
-            this.fx.spawnEqualClash(tPos);
-            this.triggerShake(0.08, 0.14);
-          }
-        } else if (evt.outcome === CombatOutcome.DefenderWins && attackerVp) {
-          // Attacker bounces backwards off the defender, tumbling away!
-          this.knockOffPiece(
-            attackerVp,
-            new Vector3(-dir.x * 5.2 + perp.x * (Math.random() - 0.5) * 1.6, 4.1, -dir.z * 5.2 + perp.z * (Math.random() - 0.5) * 1.6),
-            new Vector3(-11, (Math.random() - 0.5) * 6, (Math.random() > 0.5 ? 1 : -1) * 10)
-          );
-          if (defenderVp) defenderVp.popTimer = 0.24;
-          this.audio.playCapture();
-          this.spawnBurst(evt.toNode, 0xef5350);
-          this.triggerShake(0.09, 0.14);
-        } else if (evt.outcome === CombatOutcome.BothDestroyed) {
-          // Both pieces blast apart violently in opposite tumbling arcs!
-          const sideSign = Math.random() > 0.5 ? 1 : -1;
-          if (attackerVp) {
-            this.knockOffPiece(
-              attackerVp,
-              new Vector3(-dir.x * 4.2 + perp.x * sideSign * 2.8, 5.2, -dir.z * 4.2 + perp.z * sideSign * 2.8),
-              new Vector3(13, 8 * sideSign, -12)
-            );
-          }
-          if (defenderVp) {
-            this.knockOffPiece(
-              defenderVp,
-              new Vector3(dir.x * 4.2 - perp.x * sideSign * 2.8, 5.4, dir.z * 4.2 - perp.z * sideSign * 2.8),
-              new Vector3(-14, -8 * sideSign, 11)
-            );
-          }
-          const isBombTrade = evt.attackerRank === PieceRank.Bomb || evt.defenderRank === PieceRank.Bomb;
-          if (isBombTrade) {
-            this.fx.spawnBombExplosion(tPos);
-            this.audio.playExplosion();
-            this.triggerShake(0.24, 0.28);
-            this.cameraRig.triggerRollShake(6.0, 0.42);
-          } else {
-            this.fx.spawnEqualClash(tPos);
-            this.audio.playEqualClash();
-            this.triggerShake(0.14, 0.18);
-          }
-        } else {
-          this.audio.playFlip();
-        }
-
-        // 4. All 3 enemy mines cleared!
-        if (mineClearedNow && this.engine.countRemainingMines(defenderSide) === 0) {
-          window.setTimeout(() => {
-            if (this.disposed) return;
-            this.fx.spawnAllMinesCleared(new Vector3(0, 0.12, 0));
-            this.audio.playAllMinesCleared();
-          }, 220);
-        }
-
-        this.onActionAnimComplete(evt);
-      }, dur * 1000);
+      if (mineClearedNow && this.engine.countRemainingMines(defenderSide) === 0) {
+        this.audio.playAllMinesCleared();
+      }
     }
 
-    this.emitState();
-  }
-
-  private onActionAnimComplete(evt: BattleEvent): void {
-    this.isAnimatingAction = false;
+    // Immediate post-move completion (zero waiting for flip/slide animations)
     if (evt.resultingPhase !== GamePhase.Playing) {
-      this.cameraRig.setDramaticTilt(true);
       if (evt.resultingReason !== EndReason.FlagCaptured) {
         this.audio.playResult(evt.resultingPhase === GamePhase.Player0Win);
       }
       this.emitState();
+      this.render();
       return;
     }
 
@@ -1076,180 +721,55 @@ export class JunqiSceneController {
     }
 
     this.emitState();
+    this.render();
     if (this.engine.rules.isPvE && this.engine.currentTurn === PlayerSlot.Player1) {
       this.scheduleAIMove();
     }
   }
 
-  private resetMatchLearningCounters(): void {
-    this.recentAiMoves.length = 0;
-    this.drawState = createDrawNegotiationState();
-    this.pendingAiDrawOffer = false;
-    this.pendingDrawReqId = null;
-    this.lastAiEval = null;
-    this.lastFocusNode = null;
+  private spawnPulse(nodeIndex: number, color: string, duration: number, maxScale: number, doubleRing: boolean): void {
+    this.pulses.push({ nodeIndex, color, age: 0, duration, maxScale, doubleRing });
+    if (this.rafId === null) {
+      this.lastFrameTime = performance.now();
+      this.rafId = requestAnimationFrame(this.tickPulses);
+    }
   }
 
-  private triggerShake(intensity: number, duration: number): void {
-    this.shakeIntensity = Math.max(this.shakeIntensity, intensity);
-    this.shakeRemaining = Math.max(this.shakeRemaining, duration);
-  }
+  private tickPulses = (now: number): void => {
+    this.rafId = null;
+    if (this.disposed) return;
+    const dt = Math.min(0.05, Math.max(0.001, (now - this.lastFrameTime) / 1000));
+    this.lastFrameTime = now;
 
-  private knockOffPiece(vp: VisualPiece, velocity: Vector3, spin: Vector3): void {
-    this.visualPieces.delete(vp.pieceId);
-    vp.isMoving = false;
-    vp.isFlipping = false;
-    vp.isSelected = false;
-    vp.isRemoving = true;
-    vp.removeProgress = 0;
-    vp.removeVel.copy(velocity);
-    vp.removeSpin.copy(spin);
-    this.removingPieces.push(vp);
-  }
+    for (let i = this.pulses.length - 1; i >= 0; i--) {
+      this.pulses[i].age += dt;
+      if (this.pulses[i].age >= this.pulses[i].duration) {
+        this.pulses.splice(i, 1);
+      }
+    }
+    this.render();
+    if (this.pulses.length > 0) {
+      this.rafId = requestAnimationFrame(this.tickPulses);
+    }
+  };
 
-  private spawnBurst(nodeIndex: number, colorHex: number): void {
-    const pos = getNodeWorldPos(nodeIndex);
-    const mat = new MeshBasicMaterial({
-      color: colorHex,
-      transparent: true,
-      opacity: 0.9,
-      depthWrite: false
-    });
-    const mesh = new Mesh(this.burstGeo, mat);
-    mesh.position.set(pos.x, getPaperHeightAt(pos.x, pos.z) + 0.04, pos.z);
-    this.scene.add(mesh);
-    this.bursts.push({ mesh, progress: 0 });
-  }
-
-  // --- Selection, Legal Highlights & Hints ---
+  // --- Selection & Input ---
 
   private selectNode(nodeIndex: number): void {
     this.clearSelection();
     this.selectedNode = nodeIndex;
-    const pos = getNodeWorldPos(nodeIndex);
-    this.selectedRing.position.set(pos.x, getPaperHeightAt(pos.x, pos.z) + 0.016, pos.z);
-    const mySide = this.engine.getSideForPlayer(this.engine.currentTurn);
-    (this.selectedRing.material as MeshBasicMaterial).color.setHex(
-      mySide === Side.Red ? 0xd43828 : 0x1e60b8
-    );
-    this.selectedRing.visible = true;
-
-    for (const vp of this.visualPieces.values()) {
-      vp.isSelected = vp.nodeIndex === nodeIndex;
-    }
-
-    const projected = this.engine.getProjectedBoard();
     const legal = this.engine.getLegalActionsForCurrentTurn();
     for (const act of legal) {
       if (act.type === ActionType.Move && act.fromNode === nodeIndex) {
         this.legalTargetsForSelected.add(act.toNode);
-        const isEnemy = projected[act.toNode]?.isOccupied;
-        if (isEnemy) {
-          const atk = this.attackMarkers.get(act.toNode);
-          if (atk) atk.visible = true;
-        } else {
-          const marker = this.nodeMarkers.get(act.toNode);
-          if (marker) marker.visible = true;
-        }
       }
     }
     this.audio.playSelect();
-  }
-
-  private clearLastMoveIndicator(): void {
-    while (this.lastMoveGroup.children.length > 0) {
-      const child = this.lastMoveGroup.children[0] as Mesh;
-      this.lastMoveGroup.remove(child);
-      child.geometry?.dispose();
-      const mat = child.material as MeshBasicMaterial | undefined;
-      mat?.dispose();
-    }
-  }
-
-  private showLastMoveIndicator(evt: BattleEvent): void {
-    this.clearLastMoveIndicator();
-    const isRed = evt.actorSide === Side.Red;
-    const color = isRed ? 0xd43828 : 0x1e60b8;
-
-    // Unified visual weight matching the selected piece halo (crisp & uniform)
-    const pathOpacity = 0.78;
-    if (evt.actionType === ActionType.Flip) {
-      const p = getNodeWorldPos(evt.fromNode);
-      const geo = new PlaneGeometry(BOARD_LAYOUT.pieceWidth + 0.2, BOARD_LAYOUT.pieceDepth + 0.18);
-      geo.rotateX(-Math.PI * 0.5);
-      const mat = new MeshBasicMaterial({ color, transparent: true, opacity: pathOpacity, depthWrite: false });
-      const mesh = new Mesh(geo, mat);
-      mesh.position.set(p.x, getPaperHeightAt(p.x, p.z) + 0.015, p.z);
-      this.lastMoveGroup.add(mesh);
-      return;
-    }
-
-    // Move route: flat ribbon segments along evt.path (trimmed cleanly at origin ring outer edge!)
-    const path = evt.path;
-    if (path.length >= 2) {
-      const originOuterR = 0.23;
-      const lineMat = new MeshBasicMaterial({ color, transparent: true, opacity: pathOpacity, depthWrite: false });
-      for (let i = 0; i < path.length - 1; i++) {
-        const a = getNodeWorldPos(path[i]);
-        const b = getNodeWorldPos(path[i + 1]);
-        const dx = b.x - a.x;
-        const dz = b.z - a.z;
-        const fullLen = Math.sqrt(dx * dx + dz * dz);
-        if (fullLen < 0.01) continue;
-
-        const ux = dx / fullLen;
-        const uz = dz / fullLen;
-        // Trim start of the first segment so it meets the origin ring's outer rim cleanly (no poking inside!)
-        const startTrim = i === 0 ? Math.min(originOuterR, fullLen * 0.45) : 0;
-        const len = fullLen - startTrim;
-        if (len < 0.02) continue;
-
-        const ax = a.x + ux * startTrim;
-        const az = a.z + uz * startTrim;
-        const mx = (ax + b.x) * 0.5;
-        const mz = (az + b.z) * 0.5;
-
-        const segGeo = new PlaneGeometry(len, 0.16);
-        segGeo.rotateX(-Math.PI * 0.5);
-        const seg = new Mesh(segGeo, lineMat.clone());
-        seg.position.set(mx, getPaperHeightAt(mx, mz) + 0.017, mz);
-        seg.rotation.y = -Math.atan2(dz, dx);
-        this.lastMoveGroup.add(seg);
-      }
-      lineMat.dispose();
-
-      // Origin ring at starting node (exact same color & opacity as the route line)
-      const start = getNodeWorldPos(path[0]);
-      const startGeo = new RingGeometry(0.11, originOuterR, 20);
-      startGeo.rotateX(-Math.PI * 0.5);
-      const startMat = new MeshBasicMaterial({ color, transparent: true, opacity: pathOpacity, depthWrite: false });
-      const startMesh = new Mesh(startGeo, startMat);
-      startMesh.position.set(start.x, getPaperHeightAt(start.x, start.z) + 0.018, start.z);
-      this.lastMoveGroup.add(startMesh);
-    }
-
-    // Destination soft rectangular glow under the landed piece (exact same color & opacity)
-    const end = getNodeWorldPos(evt.toNode);
-    const endGeo = new PlaneGeometry(BOARD_LAYOUT.pieceWidth + 0.2, BOARD_LAYOUT.pieceDepth + 0.18);
-    endGeo.rotateX(-Math.PI * 0.5);
-    const endMat = new MeshBasicMaterial({ color, transparent: true, opacity: pathOpacity, depthWrite: false });
-    const endMesh = new Mesh(endGeo, endMat);
-    endMesh.position.set(end.x, getPaperHeightAt(end.x, end.z) + 0.015, end.z);
-    this.lastMoveGroup.add(endMesh);
+    this.render();
   }
 
   private clearSelection(): void {
     this.selectedNode = null;
-    this.selectedRing.visible = false;
-    for (const vp of this.visualPieces.values()) {
-      vp.isSelected = false;
-    }
-    for (const idx of this.legalTargetsForSelected) {
-      const marker = this.nodeMarkers.get(idx);
-      if (marker) marker.visible = false;
-      const atk = this.attackMarkers.get(idx);
-      if (atk) atk.visible = false;
-    }
     this.legalTargetsForSelected.clear();
   }
 
@@ -1258,22 +778,44 @@ export class JunqiSceneController {
     this.onToast?.(text, kind);
   }
 
-  // --- Pointer & Long-Press Input ---
+  private refreshProjectedBoard(): void {
+    this.projectedCache = this.engine.getProjectedBoard();
+  }
+
+  private clearPieceSprites(): void {
+    for (const c of this.pieceSpriteCache.values()) {
+      c.width = 0;
+      c.height = 0;
+    }
+    this.pieceSpriteCache.clear();
+    this.pieceCacheKey = '';
+  }
 
   private pickNodeIndex(event: PointerEvent): number | null {
-    if (!this.renderer) return null;
-    const rect = this.renderer.domElement.getBoundingClientRect();
-    this.pointerNDC.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-    this.pointerNDC.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
-    this.raycaster.setFromCamera(this.pointerNDC, this.cameraRig.camera);
-    const hits = this.raycaster.intersectObjects(this.nodeHitboxes, false);
-    if (hits.length === 0) return null;
-    return hits[0].object.userData.nodeIndex as number;
+    const px = event.clientX - this.canvasRectLeft;
+    const py = event.clientY - this.canvasRectTop;
+    const halfW = BOARD_LAYOUT.hitboxWidth * this.boardScale * 0.5;
+    const halfH = BOARD_LAYOUT.hitboxDepth * this.boardScale * 0.5;
+
+    let best: number | null = null;
+    let bestD2 = Infinity;
+    for (let i = 0; i < BoardGraph.NODE_COUNT; i++) {
+      const dx = Math.abs(px - this.nodeScreenX[i]);
+      const dy = Math.abs(py - this.nodeScreenY[i]);
+      if (dx <= halfW && dy <= halfH) {
+        const d2 = dx * dx + dy * dy;
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          best = i;
+        }
+      }
+    }
+    return best;
   }
 
   private handlePointerDown(event: PointerEvent): void {
     this.audio.unlock();
-    if (this.cameraRig.viewMode !== 'play') return;
+    if (this.viewMode !== 'play') return;
 
     this.pressDidLongTrigger = false;
     this.pressStartPos = { x: event.clientX, y: event.clientY };
@@ -1282,8 +824,7 @@ export class JunqiSceneController {
     const nodeIdx = this.pickNodeIndex(event);
     if (nodeIdx === null) return;
 
-    // Schedule long-press check for large Rank Card (only on revealed pieces!)
-    const projected = this.engine.getProjectedBoard()[nodeIdx];
+    const projected = this.projectedCache[nodeIdx];
     if (projected && projected.isOccupied && projected.isRevealed && projected.visibleSide !== null && projected.visibleRank !== null) {
       this.pressTimer = window.setTimeout(() => {
         this.pressTimer = null;
@@ -1312,43 +853,49 @@ export class JunqiSceneController {
     this.clearPressTimer();
     this.onRankCard?.(null);
 
-    // Ignore clicks/pointerups originating on HUD buttons or modals (prevents click-through!)
-    if (!this.renderer || event.target !== this.renderer.domElement) return;
-    if (wasLong || this.cameraRig.viewMode !== 'play') return;
-    if (this.engine.phase !== GamePhase.Playing || this.isAiThinking || this.isAnimatingAction) return;
+    if (event.target !== this.canvas) return;
+    if (wasLong || this.viewMode !== 'play') return;
+    if (this.engine.phase !== GamePhase.Playing || this.isAiThinking) return;
     if (this.engine.rules.isPvE && this.engine.currentTurn !== PlayerSlot.Player0) return;
 
     const nodeIdx = this.pickNodeIndex(event);
     if (nodeIdx === null) {
-      this.clearSelection();
+      if (this.selectedNode !== null) {
+        this.clearSelection();
+        this.render();
+      }
       return;
     }
 
-    // 1. Clicking a legal target moves the selected piece!
+    // 1. Clicking a legal target moves the selected piece
     if (this.selectedNode !== null && this.legalTargetsForSelected.has(nodeIdx)) {
-      this.executeActionAndAnimate(moveAction(this.selectedNode, nodeIdx));
+      this.executeActionInstant(moveAction(this.selectedNode, nodeIdx));
       return;
     }
 
-    // 2. Clicking a face-down piece flips it!
-    const projected = this.engine.getProjectedBoard()[nodeIdx];
+    // 2. Clicking a face-down piece flips it instantaneously
+    const projected = this.projectedCache[nodeIdx];
     if (projected && projected.isOccupied && !projected.isRevealed) {
-      this.executeActionAndAnimate(flipAction(nodeIdx));
+      this.executeActionInstant(flipAction(nodeIdx));
       return;
     }
 
-    // 3. Clicking a revealed friendly piece selects it!
+    // 3. Clicking a revealed friendly piece selects it
     const mySide = this.engine.getSideForPlayer(this.engine.currentTurn);
     if (projected && projected.isOccupied && projected.isRevealed && projected.visibleSide === mySide) {
       if (this.selectedNode === nodeIdx) {
         this.clearSelection();
+        this.render();
       } else {
         this.selectNode(nodeIdx);
       }
       return;
     }
 
-    this.clearSelection();
+    if (this.selectedNode !== null) {
+      this.clearSelection();
+      this.render();
+    }
   }
 
   private clearPressTimer(): void {
@@ -1358,101 +905,470 @@ export class JunqiSceneController {
     }
   }
 
+  // --- Pure 2D HiDPI Board & Piece Rendering ---
+
   private handleResize(): void {
-    if (!this.renderer) return;
     const w = this.container.clientWidth || window.innerWidth;
     const h = this.container.clientHeight || window.innerHeight;
-    this.cameraRig.resize(w, h);
-    this.renderer.setSize(w, h);
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    this.viewW = w;
+    this.viewH = h;
+    this.dpr = dpr;
+
+    this.canvas.width = Math.max(1, Math.round(w * dpr));
+    this.canvas.height = Math.max(1, Math.round(h * dpr));
+
+    const isWide = w / Math.max(1, h) >= 0.95;
+    const padLeft = 16;
+    const padRight = isWide ? 116 : 16;
+    const padTop = isWide ? 18 : 72;
+    const padBottom = 18;
+
+    const availW = Math.max(120, w - padLeft - padRight);
+    const availH = Math.max(180, h - padTop - padBottom);
+    const aspect = BOARD_LAYOUT.paperWidth / BOARD_LAYOUT.paperDepth;
+
+    let bw = availW;
+    let bh = bw / aspect;
+    if (bh > availH) {
+      bh = availH;
+      bw = bh * aspect;
+    }
+
+    this.boardW = bw;
+    this.boardH = bh;
+    this.boardX = padLeft + (availW - bw) * 0.5;
+    this.boardY = padTop + (availH - bh) * 0.5;
+    this.boardScale = bw / BOARD_LAYOUT.paperWidth;
+
+    const rect = this.canvas.getBoundingClientRect();
+    this.canvasRectLeft = rect.left;
+    this.canvasRectTop = rect.top;
+
+    // Precompute screen coordinates for all 60 nodes once per resize (zero allocs per frame)
+    for (let i = 0; i < BoardGraph.NODE_COUNT; i++) {
+      const pos = getNodeWorldPos(i);
+      const { cx, cy } = worldToPaperCanvas(pos.x, pos.z, bw, bh);
+      this.nodeScreenX[i] = this.boardX + cx;
+      this.nodeScreenY[i] = this.boardY + cy;
+    }
+
+    this.ensureBoardCache();
+    this.ensurePieceCache();
+    this.render();
   }
 
-  private updateAnimations(dt: number): void {
-    // Piece flips & path-snapping moves
-    for (const p of this.visualPieces.values()) {
-      if (p.isFlipping) {
-        p.flipProgress = Math.min(1, p.flipProgress + dt / 0.34);
-        const eased = easeOutBackGentle(p.flipProgress);
-        p.pivot.rotation.x = p.flipFrom + (p.flipTo - p.flipFrom) * Math.min(1, eased);
-        p.root.position.y = p.baseY + Math.sin(p.flipProgress * Math.PI) * 0.45;
-        if (p.flipProgress >= 1) {
-          p.pivot.rotation.x = p.flipTo;
-          p.root.position.y = p.baseY;
-          p.isFlipping = false;
-        }
-      }
+  private ensurePieceCache(): void {
+    const pwPx = Math.max(1, Math.round(BOARD_LAYOUT.pieceWidth * this.boardScale * this.dpr));
+    const phPx = Math.max(1, Math.round(BOARD_LAYOUT.pieceDepth * this.boardScale * this.dpr));
+    const key = `${pwPx}x${phPx}`;
+    if (this.pieceCacheKey === key) return;
+    this.clearPieceSprites();
+    this.pieceCacheKey = key;
+  }
 
-      if (p.isMoving && p.moveWaypoints.length >= 2) {
-        p.moveProgress = Math.min(1, p.moveProgress + dt / p.moveDuration);
-        const segCount = p.moveWaypoints.length - 1;
-        const scaled = p.moveProgress * segCount;
-        const idx = Math.min(segCount - 1, Math.floor(scaled));
-        const localT = easeInOutCubic(scaled - idx);
-        const a = p.moveWaypoints[idx];
-        const b = p.moveWaypoints[idx + 1];
-        p.root.position.lerpVectors(a, b, localT);
-        p.root.position.y += Math.sin(localT * Math.PI) * 0.24;
+  private getPieceSprite(isRevealed: boolean, side: Side | null, rank: PieceRank | null): HTMLCanvasElement {
+    const key = !isRevealed || side === null || rank === null ? 'back' : `${side}_${rank}`;
+    const existing = this.pieceSpriteCache.get(key);
+    if (existing) return existing;
 
-        if (p.moveProgress >= 1) {
-          const end = p.moveWaypoints[p.moveWaypoints.length - 1];
-          p.root.position.copy(end);
-          p.isMoving = false;
-        }
-      } else if (!p.isFlipping) {
-        // Tactile physical lift + subtle scale-up when selected, or snappy victory impact pop!
-        const targetLift = p.isSelected ? 1 : 0;
-        p.liftAmount += (targetLift - p.liftAmount) * Math.min(1, dt * 14);
-        let popBoost = 0;
-        let hopBoost = 0;
-        if (p.popTimer > 0) {
-          p.popTimer = Math.max(0, p.popTimer - dt);
-          const pt = 1 - p.popTimer / 0.28;
-          const wave = Math.sin(pt * Math.PI);
-          popBoost = wave * 0.18;
-          hopBoost = wave * 0.22;
-        }
-        p.root.position.y = p.baseY + p.liftAmount * 0.3 + hopBoost;
-        const sc = 1 + p.liftAmount * 0.065 + popBoost;
-        p.root.scale.set(sc, sc, sc);
+    const pw = BOARD_LAYOUT.pieceWidth * this.boardScale;
+    const ph = BOARD_LAYOUT.pieceDepth * this.boardScale;
+    const sprite = document.createElement('canvas');
+    sprite.width = Math.max(1, Math.round(pw * this.dpr));
+    sprite.height = Math.max(1, Math.round(ph * this.dpr));
+    const sctx = sprite.getContext('2d')!;
+    sctx.scale(sprite.width / pw, sprite.height / ph);
+
+    const borderW = Math.max(1.5, 0.032 * this.boardScale);
+    const innerInset = Math.max(3, 0.072 * this.boardScale);
+    const innerW = Math.max(1, 0.015 * this.boardScale);
+    const fontSize = Math.round(ph * 0.58);
+    const cx = pw * 0.5;
+    const cy = ph * 0.5;
+
+    if (key === 'back') {
+      // Unrevealed piece back: pure solid rgb(121, 155, 46)
+      sctx.fillStyle = PIECE_BACK_BG;
+      sctx.fillRect(0, 0, pw, ph);
+      sctx.strokeStyle = PIECE_BACK_BORDER;
+      sctx.lineWidth = borderW;
+      sctx.strokeRect(borderW * 0.5, borderW * 0.5, pw - borderW, ph - borderW);
+    } else {
+      const isRed = side === Side.Red;
+      sctx.fillStyle = isRed ? PIECE_RED_BG : PIECE_BLUE_BG;
+      sctx.fillRect(0, 0, pw, ph);
+
+      // Crisp white double border
+      sctx.strokeStyle = 'rgba(255,255,255,0.92)';
+      sctx.lineWidth = borderW * 1.15;
+      sctx.strokeRect(borderW * 0.9, borderW * 0.9, pw - borderW * 1.8, ph - borderW * 1.8);
+
+      sctx.strokeStyle = 'rgba(255,255,255,0.45)';
+      sctx.lineWidth = innerW;
+      sctx.strokeRect(innerInset, innerInset, pw - innerInset * 2, ph - innerInset * 2);
+
+      if (rank === PieceRank.Flag) {
+        // Crisp vector red flag icon (🚩) with white pole & outline
+        const poleX = cx - ph * 0.22;
+        const topY = cy - ph * 0.30;
+        const botY = cy + ph * 0.31;
+        const flagW = ph * 0.56;
+        const flagH = ph * 0.34;
+        const lw = Math.max(2, ph * 0.065);
+
+        sctx.beginPath();
+        sctx.moveTo(poleX + lw * 0.3, topY + ph * 0.03);
+        sctx.bezierCurveTo(
+          poleX + flagW * 0.38, topY - ph * 0.06,
+          poleX + flagW * 0.65, topY + ph * 0.12,
+          poleX + flagW, topY + ph * 0.04
+        );
+        sctx.lineTo(poleX + flagW, topY + flagH + ph * 0.03);
+        sctx.bezierCurveTo(
+          poleX + flagW * 0.65, topY + flagH + ph * 0.11,
+          poleX + flagW * 0.38, topY + flagH - ph * 0.07,
+          poleX + lw * 0.3, topY + flagH + ph * 0.02
+        );
+        sctx.closePath();
+        sctx.fillStyle = '#ff261b';
+        sctx.fill();
+        sctx.strokeStyle = '#ffffff';
+        sctx.lineWidth = Math.max(1.8, ph * 0.045);
+        sctx.lineJoin = 'round';
+        sctx.stroke();
+
+        sctx.strokeStyle = '#ffffff';
+        sctx.lineWidth = lw;
+        sctx.lineCap = 'round';
+        sctx.beginPath();
+        sctx.moveTo(poleX, topY);
+        sctx.lineTo(poleX, botY);
+        sctx.stroke();
+
+        sctx.fillStyle = '#ffd54f';
+        sctx.beginPath();
+        sctx.arc(poleX, topY - lw * 0.25, lw * 0.72, 0, Math.PI * 2);
+        sctx.fill();
+
+        sctx.beginPath();
+        sctx.moveTo(poleX - lw * 1.3, botY);
+        sctx.lineTo(poleX + lw * 1.3, botY);
+        sctx.stroke();
+      } else {
+        sctx.fillStyle = '#ffffff';
+        sctx.font = `900 ${fontSize}px "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif`;
+        sctx.textAlign = 'center';
+        sctx.textBaseline = 'middle';
+        sctx.fillText(RANK_LABELS[rank!], cx, cy + Math.max(1, fontSize * 0.04));
       }
     }
 
-    // Knocked-off pieces fly in a lively tumbling arc with gravity & fade-out shrink
-    for (let i = this.removingPieces.length - 1; i >= 0; i--) {
-      const vp = this.removingPieces[i];
-      vp.removeProgress = Math.min(1, vp.removeProgress + dt / 0.44);
-      vp.removeVel.y -= 13.5 * dt;
-      vp.root.position.addScaledVector(vp.removeVel, dt);
-      vp.root.rotation.x += vp.removeSpin.x * dt;
-      vp.root.rotation.y += vp.removeSpin.y * dt;
-      vp.root.rotation.z += vp.removeSpin.z * dt;
-      // Keep full readable size during the first half of flight, then shrink swiftly
-      const shrinkT = Math.max(0, (vp.removeProgress - 0.35) / 0.65);
-      const s = Math.max(0.01, 1 - shrinkT * shrinkT);
-      vp.root.scale.set(s, s, s);
-      if (vp.removeProgress >= 1) {
-        this.piecesGroup.remove(vp.root);
-        this.removingPieces.splice(i, 1);
+    this.pieceSpriteCache.set(key, sprite);
+    return sprite;
+  }
+
+  private ensureBoardCache(): void {
+    const cw = Math.max(1, Math.round(this.boardW * this.dpr));
+    const ch = Math.max(1, Math.round(this.boardH * this.dpr));
+    const key = `${cw}x${ch}`;
+    if (this.boardCacheKey === key) return;
+    this.boardCacheKey = key;
+
+    this.boardCacheCanvas.width = cw;
+    this.boardCacheCanvas.height = ch;
+    const bctx = this.boardCacheCanvas.getContext('2d');
+    if (!bctx) return;
+
+    // Draw board in logical 2048-tall reference coordinates for identical crispness & proportions
+    const refH = 2048;
+    const refW = Math.round(refH * (BOARD_LAYOUT.paperWidth / BOARD_LAYOUT.paperDepth));
+    bctx.save();
+    bctx.scale(cw / refW, ch / refH);
+
+    const framePad = 24;
+    bctx.fillStyle = BOARD_FRAME_FILL;
+    bctx.fillRect(0, 0, refW, refH);
+    bctx.strokeStyle = BOARD_FRAME_OUTER;
+    bctx.lineWidth = 10;
+    bctx.strokeRect(5, 5, refW - 10, refH - 10);
+
+    bctx.fillStyle = BOARD_BG;
+    bctx.fillRect(framePad, framePad, refW - framePad * 2, refH - framePad * 2);
+
+    // Subtle clean vertical wood-tone streaks matching schematic
+    bctx.save();
+    bctx.beginPath();
+    bctx.rect(framePad, framePad, refW - framePad * 2, refH - framePad * 2);
+    bctx.clip();
+    for (let i = 0; i < 64; i++) {
+      const gx = framePad + hash2D(i, 1.7) * (refW - framePad * 2);
+      const gw = 14 + hash2D(i, 4.3) * 44;
+      const darker = hash2D(i, 7.1) > 0.5;
+      bctx.fillStyle = darker ? 'rgba(128,104,68,0.055)' : 'rgba(232,216,184,0.065)';
+      bctx.fillRect(gx, framePad, gw, refH - framePad * 2);
+    }
+    bctx.restore();
+
+    bctx.strokeStyle = BOARD_FRAME_INNER;
+    bctx.lineWidth = 5;
+    bctx.strokeRect(framePad, framePad, refW - framePad * 2, refH - framePad * 2);
+
+    // Roads (dark outline + warm cream center)
+    const drawnEdges = new Set<string>();
+    const roadList: Array<{ c1: { cx: number; cy: number }; c2: { cx: number; cy: number } }> = [];
+    for (const node of this.graph.nodes) {
+      const p1 = getNodeWorldPos(node.index);
+      const c1 = worldToPaperCanvas(p1.x, p1.z, refW, refH);
+      for (const e of node.edges) {
+        if (e.type !== EdgeType.Road) continue;
+        const k = node.index < e.to ? `${node.index}-${e.to}` : `${e.to}-${node.index}`;
+        if (drawnEdges.has(k)) continue;
+        drawnEdges.add(k);
+        const p2 = getNodeWorldPos(e.to);
+        roadList.push({ c1, c2: worldToPaperCanvas(p2.x, p2.z, refW, refH) });
+      }
+    }
+    bctx.lineCap = 'round';
+    bctx.strokeStyle = '#3d3020';
+    bctx.lineWidth = 15;
+    for (const { c1, c2 } of roadList) {
+      bctx.beginPath();
+      bctx.moveTo(c1.cx, c1.cy);
+      bctx.lineTo(c2.cx, c2.cy);
+      bctx.stroke();
+    }
+    bctx.strokeStyle = '#d4be92';
+    bctx.lineWidth = 7;
+    for (const { c1, c2 } of roadList) {
+      bctx.beginPath();
+      bctx.moveTo(c1.cx, c1.cy);
+      bctx.lineTo(c2.cx, c2.cy);
+      bctx.stroke();
+    }
+
+    // Railways (crisp black & white alternating dashes)
+    for (const node of this.graph.nodes) {
+      const p1 = getNodeWorldPos(node.index);
+      const c1 = worldToPaperCanvas(p1.x, p1.z, refW, refH);
+      for (const e of node.edges) {
+        if (e.type !== EdgeType.Railway) continue;
+        const k = node.index < e.to ? `${node.index}-${e.to}` : `${e.to}-${node.index}`;
+        if (drawnEdges.has(k)) continue;
+        drawnEdges.add(k);
+        const p2 = getNodeWorldPos(e.to);
+        const c2 = worldToPaperCanvas(p2.x, p2.z, refW, refH);
+
+        bctx.save();
+        bctx.strokeStyle = '#111111';
+        bctx.lineWidth = 26;
+        bctx.lineCap = 'butt';
+        bctx.beginPath();
+        bctx.moveTo(c1.cx, c1.cy);
+        bctx.lineTo(c2.cx, c2.cy);
+        bctx.stroke();
+
+        bctx.strokeStyle = '#ffffff';
+        bctx.lineWidth = 16;
+        bctx.setLineDash([28, 28]);
+        bctx.beginPath();
+        bctx.moveTo(c1.cx, c1.cy);
+        bctx.lineTo(c2.cx, c2.cy);
+        bctx.stroke();
+        bctx.restore();
       }
     }
 
-    // Combat pulse burst rings
-    for (let i = this.bursts.length - 1; i >= 0; i--) {
-      const b = this.bursts[i];
-      b.progress = Math.min(1, b.progress + dt / 0.42);
-      const s = 1 + b.progress * 2.2;
-      b.mesh.scale.set(s, 1, s);
-      (b.mesh.material as MeshBasicMaterial).opacity = (1 - b.progress) * 0.85;
-      if (b.progress >= 1) {
-        this.scene.remove(b.mesh);
-        (b.mesh.material as MeshBasicMaterial).dispose();
-        this.bursts.splice(i, 1);
+    // 60 Nodes
+    for (const node of this.graph.nodes) {
+      const pos = getNodeWorldPos(node.index);
+      const { cx, cy } = worldToPaperCanvas(pos.x, pos.z, refW, refH);
+
+      if (node.type === NodeType.Normal) {
+        this.drawStationBox(bctx, cx, cy);
+      } else if (node.type === NodeType.Camp) {
+        bctx.fillStyle = BOARD_BG;
+        bctx.beginPath();
+        bctx.arc(cx, cy, 62, 0, Math.PI * 2);
+        bctx.fill();
+
+        bctx.strokeStyle = '#2f3a18';
+        bctx.lineWidth = 36;
+        bctx.beginPath();
+        bctx.arc(cx, cy, 46, 0, Math.PI * 2);
+        bctx.stroke();
+
+        bctx.strokeStyle = '#9ac047';
+        bctx.lineWidth = 26;
+        bctx.beginPath();
+        bctx.arc(cx, cy, 46, 0, Math.PI * 2);
+        bctx.stroke();
+      } else if (node.type === NodeType.Headquarters) {
+        const tabW = 24;
+        const tabH = 44;
+        const rw = 122;
+        for (const side of [-1, 1]) {
+          const tx = side < 0 ? cx - rw * 0.5 - tabW + 2 : cx + rw * 0.5 - 2;
+          bctx.fillStyle = '#e3a049';
+          bctx.fillRect(tx, cy - tabH * 0.5, tabW, tabH);
+          bctx.strokeStyle = '#4a3316';
+          bctx.lineWidth = 4;
+          bctx.strokeRect(tx, cy - tabH * 0.5, tabW, tabH);
+        }
+        this.drawStationBox(bctx, cx, cy);
       }
+    }
+
+    bctx.restore();
+  }
+
+  private drawStationBox(bctx: CanvasRenderingContext2D, cx: number, cy: number): void {
+    const rw = 122;
+    const rh = 72;
+    bctx.fillStyle = PIECE_BACK_BG;
+    bctx.fillRect(cx - rw * 0.5, cy - rh * 0.5, rw, rh);
+    bctx.strokeStyle = '#2c3815';
+    bctx.lineWidth = 4;
+    bctx.strokeRect(cx - rw * 0.5, cy - rh * 0.5, rw, rh);
+
+    const iw = 86;
+    const ih = 44;
+    bctx.fillStyle = '#545a3d';
+    bctx.fillRect(cx - iw * 0.5, cy - ih * 0.5, iw, ih);
+    bctx.strokeStyle = '#252d14';
+    bctx.lineWidth = 3;
+    bctx.strokeRect(cx - iw * 0.5, cy - ih * 0.5, iw, ih);
+  }
+
+  private render(): void {
+    const ctx = this.ctx;
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+
+    // 1. Pure solid sky-blue background
+    ctx.fillStyle = SKY_BLUE_BG;
+    ctx.fillRect(0, 0, this.viewW, this.viewH);
+
+    // 2. Cached HiDPI schematic board
+    ctx.drawImage(this.boardCacheCanvas, this.boardX, this.boardY, this.boardW, this.boardH);
+
+    const pw = BOARD_LAYOUT.pieceWidth * this.boardScale;
+    const ph = BOARD_LAYOUT.pieceDepth * this.boardScale;
+
+    // 3. Last-move route indicator (under pieces)
+    if (this.lastMoveEvent) {
+      const evt = this.lastMoveEvent;
+      const color = evt.actorSide === Side.Red ? '#e53935' : '#1e60b8';
+      ctx.save();
+      if (evt.actionType === ActionType.Move && evt.path.length >= 2) {
+        ctx.strokeStyle = color;
+        ctx.globalAlpha = 0.85;
+        ctx.lineWidth = Math.max(4, 0.14 * this.boardScale);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        evt.path.forEach((n, idx) => {
+          const sx = this.nodeScreenX[n];
+          const sy = this.nodeScreenY[n];
+          if (idx === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        });
+        ctx.stroke();
+
+        const startX = this.nodeScreenX[evt.path[0]];
+        const startY = this.nodeScreenY[evt.path[0]];
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(startX, startY, Math.max(5, 0.16 * this.boardScale), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      const endX = this.nodeScreenX[evt.toNode];
+      const endY = this.nodeScreenY[evt.toNode];
+      const pad = Math.max(4, 0.08 * this.boardScale);
+      ctx.globalAlpha = 0.92;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = Math.max(3, 0.065 * this.boardScale);
+      ctx.strokeRect(endX - pw * 0.5 - pad, endY - ph * 0.5 - pad, pw + pad * 2, ph + pad * 2);
+      ctx.restore();
+    }
+
+    // 4. Selected piece outline (under pieces)
+    if (this.selectedNode !== null) {
+      const mySide = this.engine.getSideForPlayer(this.engine.currentTurn);
+      const sx = this.nodeScreenX[this.selectedNode];
+      const sy = this.nodeScreenY[this.selectedNode];
+      const pad = Math.max(4, 0.09 * this.boardScale);
+      ctx.save();
+      ctx.strokeStyle = mySide === Side.Red ? '#ffeb3b' : '#ffe066';
+      ctx.lineWidth = Math.max(3.5, 0.075 * this.boardScale);
+      ctx.strokeRect(sx - pw * 0.5 - pad, sy - ph * 0.5 - pad, pw + pad * 2, ph + pad * 2);
+      ctx.restore();
+    }
+
+    // 5. All pieces blitted from pre-rendered HiDPI sprite cache (zero per-frame text/bezier raster)
+    const projected = this.projectedCache;
+    const halfPw = pw * 0.5;
+    const halfPh = ph * 0.5;
+
+    for (let i = 0; i < projected.length; i++) {
+      const cell = projected[i];
+      if (!cell.isOccupied) continue;
+      const sprite = this.getPieceSprite(cell.isRevealed, cell.visibleSide, cell.visibleRank);
+      ctx.drawImage(sprite, this.nodeScreenX[cell.nodeIndex] - halfPw, this.nodeScreenY[cell.nodeIndex] - halfPh, pw, ph);
+    }
+
+    // 6. Legal move dots & capturable enemy borders (over pieces for crisp readability)
+    if (this.selectedNode !== null && this.legalTargetsForSelected.size > 0) {
+      for (const target of this.legalTargetsForSelected) {
+        const cx = this.nodeScreenX[target];
+        const cy = this.nodeScreenY[target];
+        const occupied = projected[target]?.isOccupied;
+        if (occupied) {
+          const pad = Math.max(2, 0.04 * this.boardScale);
+          ctx.save();
+          ctx.strokeStyle = '#ff3d00';
+          ctx.lineWidth = Math.max(3, 0.065 * this.boardScale);
+          ctx.strokeRect(cx - halfPw - pad, cy - halfPh - pad, pw + pad * 2, ph + pad * 2);
+          ctx.restore();
+        } else {
+          ctx.save();
+          ctx.fillStyle = 'rgba(46, 125, 50, 0.92)';
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = Math.max(1.5, 0.025 * this.boardScale);
+          ctx.beginPath();
+          ctx.arc(cx, cy, Math.max(6, 0.16 * this.boardScale), 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+    }
+
+    // 7. Brief non-blocking 2D ring pulses for special reveals / captures
+    for (const p of this.pulses) {
+      const t = Math.min(1, p.age / p.duration);
+      const ease = 1 - (1 - t) * (1 - t);
+      const cx = this.nodeScreenX[p.nodeIndex];
+      const cy = this.nodeScreenY[p.nodeIndex];
+      const r = pw * (0.42 + (p.maxScale - 0.42) * ease);
+      ctx.save();
+      ctx.strokeStyle = p.color;
+      ctx.globalAlpha = (1 - t) * 0.9;
+      ctx.lineWidth = Math.max(2.5, (1 - t) * 0.08 * this.boardScale);
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+      if (p.doubleRing) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, r * 0.72, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
     }
   }
 
   private emitState(): void {
     this.onStateChange?.({
-      viewMode: this.cameraRig.viewMode,
+      viewMode: this.viewMode,
       phase: this.engine.phase,
       endReason: this.engine.endReason,
       currentTurn: this.engine.currentTurn,
@@ -1472,26 +1388,4 @@ export class JunqiSceneController {
       lastToast: this.lastToast
     });
   }
-
-  private loop = (now: number): void => {
-    if (this.disposed || !this.renderer) return;
-    const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
-    this.lastTime = now;
-
-    this.updateAnimations(dt);
-    this.fx.update(dt);
-    this.cameraRig.update(dt);
-
-    // Subtle micro-shake on bomb explosion / equal-rank clash
-    if (this.shakeRemaining > 0) {
-      this.shakeRemaining = Math.max(0, this.shakeRemaining - dt);
-      const decay = this.shakeRemaining / 0.28;
-      this.cameraRig.camera.position.x += (Math.random() - 0.5) * this.shakeIntensity * decay;
-      this.cameraRig.camera.position.z += (Math.random() - 0.5) * this.shakeIntensity * decay;
-      if (this.shakeRemaining <= 0) this.shakeIntensity = 0;
-    }
-
-    this.renderer.render(this.scene, this.cameraRig.camera);
-    this.rafId = requestAnimationFrame(this.loop);
-  };
 }

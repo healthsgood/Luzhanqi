@@ -20,7 +20,7 @@ export default function App() {
   const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
   const isLiteMode = pathname === '/lite' || pathname === '/lite/' || pathname.startsWith('/lite/');
   const [game, setGame] = createSignal<SceneGameState>({
-    viewMode: isLiteMode ? 'play' : 'menu',
+    viewMode: 'play',
     phase: GamePhase.Playing,
     endReason: EndReason.None,
     currentTurn: PlayerSlot.Player0,
@@ -83,12 +83,10 @@ export default function App() {
     controller?.updateRules(partial);
   };
 
-  const hasStartedMatch = () => game().stats.totalSteps > 0 && game().phase === GamePhase.Playing;
-
   return (
     <div
       class="app-shell"
-      style="position:relative;width:100vw;height:100vh;overflow:hidden;background:#1e1712;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;"
+      style="position:relative;width:100vw;height:100vh;overflow:hidden;background:#96d1f1;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;"
     >
       <GameCanvas
         liteMode={isLiteMode}
@@ -101,132 +99,71 @@ export default function App() {
         onToast={showToast}
       />
 
-      {/* MENU VIEW: Clean title + Start/Continue + Rules directly over courtyard */}
-      <Show when={game().viewMode === 'menu'}>
-        <div
-          class="menu-overlay"
-          style="position:fixed;z-index:10;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:0;gap:28px;pointer-events:none;"
+      {/* PLAY VIEW: Direct launch straight into game (no menu, no intro transition) */}
+      <div class={`junqi-dock ${isWideLayout() ? 'junqi-dock-vertical' : 'junqi-dock-horizontal'}`}>
+        <button
+          type="button"
+          class="junqi-btn junqi-btn-jade"
+          onClick={() => controller?.startNewGame()}
         >
-          <div style="text-align:center;text-shadow:0 6px 24px rgba(0,0,0,0.68);">
-            <h1 style="margin:0;color:#fff4db;font-size:clamp(46px,6.8vw,72px);font-weight:900;letter-spacing:18px;padding-left:18px;">
-              军棋
-            </h1>
-          </div>
+          新局
+        </button>
 
-          <div style="display:flex;flex-direction:column;align-items:center;gap:14px;pointer-events:auto;">
-            <div style="display:flex;gap:14px;">
-              <Show when={hasStartedMatch()}>
-                <button
-                  type="button"
-                  class="junqi-btn junqi-btn-jade"
-                  style="padding:14px 36px;font-size:20px;letter-spacing:3px;border-radius:16px;"
-                  onClick={() => controller?.setViewMode('play')}
-                >
-                  继续对局
-                </button>
-              </Show>
+        <button
+          type="button"
+          class="junqi-btn"
+          onClick={() => setShowRules(true)}
+        >
+          规则
+        </button>
 
-              <button
-                type="button"
-                class="junqi-btn junqi-btn-primary"
-                style="padding:14px 46px;font-size:21px;letter-spacing:4px;border-radius:16px;"
-                onClick={() => {
-                  if (game().phase !== GamePhase.Playing || game().stats.totalSteps > 0) {
-                    controller?.startNewGame();
-                  }
-                  controller?.setViewMode('play');
-                }}
-              >
-                {hasStartedMatch() ? '重开新局' : '开始游戏'}
-              </button>
-            </div>
+        <button
+          type="button"
+          class="junqi-btn"
+          disabled={!game().canUndo}
+          onClick={() => controller?.undoMove()}
+        >
+          悔棋
+        </button>
 
-            <button
-              type="button"
-              class="junqi-btn"
-              style="padding:10px 34px;font-size:16px;letter-spacing:3px;border-radius:14px;"
-              onClick={() => setShowRules(true)}
+        <button
+          type="button"
+          class="junqi-btn"
+          disabled={game().phase !== GamePhase.Playing}
+          onClick={() => controller?.requestDraw()}
+        >
+          {game().drawCooldownRemaining > 0 ? `求和(${game().drawCooldownRemaining})` : '求和'}
+        </button>
+
+        <button
+          type="button"
+          class="junqi-btn junqi-btn-danger"
+          disabled={game().phase !== GamePhase.Playing}
+          onClick={() => controller?.resign()}
+        >
+          认输
+        </button>
+
+        <div
+          style={
+            isWideLayout()
+              ? 'margin-top:4px;padding-top:8px;border-top:1px solid rgba(231,194,125,0.22);display:flex;flex-direction:column;align-items:center;gap:3px;color:#e6d5b2;font-size:12px;font-weight:700;line-height:1.25;white-space:nowrap;'
+              : 'margin-left:2px;padding-left:8px;border-left:1px solid rgba(231,194,125,0.22);display:flex;flex-direction:row;align-items:center;gap:8px;color:#e6d5b2;font-size:12px;font-weight:700;white-space:nowrap;'
+          }
+        >
+          <span>红雷:{game().remainingRedMines}</span>
+          <span>蓝雷:{game().remainingBlueMines}</span>
+          <span>步:{game().stats.totalSteps}</span>
+          <Show when={isLiteMode}>
+            <a
+              href="/"
+              style="color:#ffe1a3;font-size:11px;text-decoration:none;border:1px solid rgba(255,225,163,0.35);padding:1px 6px;border-radius:6px;"
             >
-              规则
-            </button>
-          </div>
+              极简4b
+            </a>
+          </Show>
         </div>
-      </Show>
-
-      {/* PLAY VIEW: Adaptive dock (right vertical rail on wide screens, top horizontal bar on tall/narrow screens) */}
-      <Show when={game().viewMode === 'play'}>
-        <div class={`junqi-dock ${isWideLayout() ? 'junqi-dock-vertical' : 'junqi-dock-horizontal'}`}>
-          {/* Curved hollow back arrow to Menu */}
-          <button
-            type="button"
-            class="junqi-btn junqi-icon-btn"
-            aria-label="返回菜单"
-            title="返回菜单"
-            onClick={() => controller?.setViewMode('menu')}
-          >
-            <svg
-              width="24"
-              height="24"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <path d="M9 14L4 9l5-5" />
-              <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
-            </svg>
-          </button>
-
-          <button
-            type="button"
-            class="junqi-btn"
-            disabled={!game().canUndo}
-            onClick={() => controller?.undoMove()}
-          >
-            悔棋
-          </button>
-
-          <button
-            type="button"
-            class="junqi-btn"
-            disabled={game().phase !== GamePhase.Playing}
-            onClick={() => controller?.requestDraw()}
-          >
-            {game().drawCooldownRemaining > 0 ? `求和(${game().drawCooldownRemaining})` : '求和'}
-          </button>
-
-          <button
-            type="button"
-            class="junqi-btn junqi-btn-danger"
-            disabled={game().phase !== GamePhase.Playing}
-            onClick={() => controller?.resign()}
-          >
-            认输
-          </button>
-
-          <div
-            style={
-              isWideLayout()
-                ? 'margin-top:4px;padding-top:8px;border-top:1px solid rgba(231,194,125,0.22);display:flex;flex-direction:column;align-items:center;gap:3px;color:#e6d5b2;font-size:12px;font-weight:700;line-height:1.25;white-space:nowrap;'
-                : 'margin-left:2px;padding-left:8px;border-left:1px solid rgba(231,194,125,0.22);display:flex;flex-direction:row;align-items:center;gap:8px;color:#e6d5b2;font-size:12px;font-weight:700;white-space:nowrap;'
-            }
-          >
-            <span>红雷:{game().remainingRedMines}</span>
-            <span>蓝雷:{game().remainingBlueMines}</span>
-            <span>步:{game().stats.totalSteps}</span>
-            <Show when={isLiteMode}>
-              <a
-                href="/"
-                style="color:#ffe1a3;font-size:11px;text-decoration:none;border:1px solid rgba(255,225,163,0.35);padding:1px 6px;border-radius:6px;"
-              >
-                极简4b
-              </a>
-            </Show>
-          </div>
-        </div>
-      </Show>
+      </div>
 
       <Show when={toast()}>
         {(notice) => (
@@ -457,9 +394,9 @@ export default function App() {
                 type="button"
                 class="junqi-btn"
                 style="padding:11px 22px;font-size:16px;"
-                onClick={() => controller?.setViewMode('menu')}
+                onClick={() => setShowRules(true)}
               >
-                返回菜单
+                规则设置
               </button>
             </div>
           </div>
