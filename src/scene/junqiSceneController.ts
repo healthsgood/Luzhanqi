@@ -1,26 +1,16 @@
 import {
-  ACESFilmicToneMapping,
   BufferGeometry,
   CanvasTexture,
   Color,
-  DirectionalLight,
-  Float32BufferAttribute,
   Group,
-  HemisphereLight,
   Mesh,
   MeshBasicMaterial,
-  MeshStandardMaterial,
-  PCFSoftShadowMap,
+  NoToneMapping,
   PlaneGeometry,
-  PointLight,
-  Points,
-  PointsMaterial,
   Raycaster,
   RingGeometry,
   Scene,
-  SRGBColorSpace,
   Texture,
-  TextureLoader,
   Vector2,
   Vector3
 } from 'three';
@@ -68,7 +58,6 @@ import {
 } from './persistence';
 import { SpecialEffectsManager } from './specialEffects';
 import {
-  buildCurvedCourtyardSweep,
   buildFoldedPaperBoard,
   createChamferedPieceBodyGeometry,
   createSharedHitboxGeometry,
@@ -76,18 +65,10 @@ import {
 } from './meshBuilders';
 import {
   createPaperBoardTextures,
-  PieceTextureCache,
-  releaseCanvas
+  PieceTextureCache
 } from './proceduralTextures';
-import {
-  getWeatherPreset,
-  resolveAutoWeatherPreset,
-  WeatherPreset,
-  WeatherPresetId
-} from './weatherPresets';
 
 export interface SceneGameState {
-  activePreset: WeatherPresetId;
   viewMode: CameraViewMode;
   phase: GamePhase;
   endReason: EndReason;
@@ -195,29 +176,16 @@ export class JunqiSceneController {
   private readonly paperTextures = createPaperBoardTextures(this.graph);
   private readonly loadedTextures: Texture[] = [];
   private readonly sharedGeometries: BufferGeometry[] = [];
-  private readonly sharedMaterials: (MeshStandardMaterial | MeshBasicMaterial | PointsMaterial)[] = [];
-  private readonly frontMatCache = new Map<string, MeshStandardMaterial>();
+  private readonly sharedMaterials: MeshBasicMaterial[] = [];
+  private readonly frontMatCache = new Map<string, MeshBasicMaterial>();
 
   private readonly pieceBodyGeo: BufferGeometry;
   private readonly piecePlateGeo: PlaneGeometry;
   private readonly pieceHitboxGeo: BufferGeometry;
-  private readonly pieceBodyMat: MeshStandardMaterial;
-  private readonly pieceBackMat: MeshStandardMaterial;
+  private readonly pieceBodyMat: MeshBasicMaterial;
+  private readonly pieceBackMat: MeshBasicMaterial;
   private readonly hitboxMat: MeshBasicMaterial;
   private readonly burstGeo: RingGeometry;
-
-  private readonly dirLight: DirectionalLight;
-  private readonly hemiLight: HemisphereLight;
-  private readonly lampLight: PointLight;
-  private readonly textureLoader = new TextureLoader();
-  private readonly bgTextureMap = new Map<WeatherPresetId, Texture>();
-  private readonly bgBackMat: MeshBasicMaterial;
-  private readonly bgFrontMat: MeshBasicMaterial;
-
-  private rainPoints: Points | null = null;
-  private rainMat: PointsMaterial | null = null;
-  private rainCanvas: HTMLCanvasElement | null = null;
-  private rainVelocities: Float32Array = new Float32Array(0);
 
   // Interactive board pieces & node hitboxes
   private readonly piecesGroup = new Group();
@@ -240,15 +208,6 @@ export class JunqiSceneController {
   private pressTimer: number | null = null;
   private pressStartPos = { x: 0, y: 0 };
   private pressDidLongTrigger = false;
-
-  private readonly daytimeChoice: 'sunny' | 'rainy_wet' = Math.random() < 0.75 ? 'sunny' : 'rainy_wet';
-  private activePreset: WeatherPreset = getWeatherPreset(resolveAutoWeatherPreset(this.daytimeChoice));
-  private fromPreset: WeatherPreset = this.activePreset;
-  private targetPreset: WeatherPreset = this.activePreset;
-  private weatherLerp = 1;
-  private readonly weatherDuration = 1.2;
-  private autoWeatherTimer: number | null = null;
-  private flameTime = 0;
 
   private rafId: number | null = null;
   private lastTime = 0;
@@ -285,77 +244,11 @@ export class JunqiSceneController {
       this.cameraRig.setViewMode('play', true);
     }
 
-    this.scene.background = new Color(this.liteMode ? 0x1e1712 : this.activePreset.fogColor);
+    // Pure solid sky-blue background matching tmp/背景和底盘示意图png.png (no 3D sweep, no weather)
+    this.scene.background = new Color(0x96d1f1);
     this.scene.fog = null;
 
-    // 3D curved L-shaped courtyard cyclorama sweep (skipped in liteMode)
-    this.bgBackMat = new MeshBasicMaterial({ color: 0xffffff, depthWrite: true });
-    this.bgFrontMat = new MeshBasicMaterial({
-      color: 0xffffff,
-      transparent: true,
-      opacity: 0,
-      depthWrite: false
-    });
-    this.sharedMaterials.push(this.bgBackMat, this.bgFrontMat);
-
-    if (!this.liteMode) {
-      const sweepGeo = buildCurvedCourtyardSweep();
-      this.sharedGeometries.push(sweepGeo);
-
-      const sweepBack = new Mesh(sweepGeo, this.bgBackMat);
-      sweepBack.position.y = -0.02;
-      this.scene.add(sweepBack);
-
-      const sweepFront = new Mesh(sweepGeo, this.bgFrontMat);
-      sweepFront.position.y = -0.012;
-      sweepFront.position.z = 0.02;
-      this.scene.add(sweepFront);
-
-      // Load ONLY the currently active courtyard texture on startup (saves ~80% bandwidth & ~18MB GPU VRAM!)
-      this.ensureCourtyardTexture(this.activePreset.id);
-    }
-
-    // Lighting rig (flat shadow-free lighting in liteMode; full courtyard rig otherwise)
-    this.hemiLight = new HemisphereLight(
-      this.liteMode ? 0xf6eedf : this.activePreset.hemiSkyColor,
-      this.liteMode ? 0x3b3228 : this.activePreset.hemiGroundColor,
-      this.liteMode ? 1.35 : this.activePreset.hemiIntensity
-    );
-    this.scene.add(this.hemiLight);
-
-    this.dirLight = new DirectionalLight(
-      this.liteMode ? 0xfff5e4 : this.activePreset.dirLightColor,
-      this.liteMode ? 1.05 : this.activePreset.dirLightIntensity
-    );
-    if (this.liteMode) {
-      this.dirLight.position.set(0, 14, 4);
-      this.dirLight.castShadow = false;
-    } else {
-      this.dirLight.position.set(...this.activePreset.dirLightPos);
-      this.dirLight.castShadow = true;
-      this.dirLight.shadow.mapSize.set(1024, 1024);
-      this.dirLight.shadow.camera.near = 2;
-      this.dirLight.shadow.camera.far = 38;
-      const d = 10.5;
-      this.dirLight.shadow.camera.left = -d;
-      this.dirLight.shadow.camera.right = d;
-      this.dirLight.shadow.camera.top = d;
-      this.dirLight.shadow.camera.bottom = -d;
-      this.dirLight.shadow.bias = -0.0004;
-    }
-    this.scene.add(this.dirLight);
-
-    this.lampLight = new PointLight(
-      this.activePreset.lampColor,
-      this.liteMode ? 0 : this.activePreset.lampIntensity,
-      34,
-      1.25
-    );
-    this.lampLight.position.set(0.2, 6.2, 0.8);
-    this.lampLight.castShadow = false;
-    this.scene.add(this.lampLight);
-
-    // Worn folded paper board resting directly on the courtyard dirt
+    // Flat unlit board matching the schematic
     this.scene.add(buildFoldedPaperBoard(this.paperTextures));
     this.scene.add(this.piecesGroup);
     this.scene.add(this.lastMoveGroup);
@@ -369,11 +262,9 @@ export class JunqiSceneController {
     this.burstGeo.rotateX(-Math.PI * 0.5);
     this.sharedGeometries.push(this.pieceBodyGeo, this.piecePlateGeo, this.pieceHitboxGeo, this.burstGeo);
 
-    this.pieceBodyMat = new MeshStandardMaterial({ color: 0x3b4838, roughness: 0.38, metalness: 0.08 });
-    this.pieceBackMat = new MeshStandardMaterial({
-      map: this.pieceTextureCache.getBackTexture(),
-      roughness: 0.54,
-      metalness: 0.04
+    this.pieceBodyMat = new MeshBasicMaterial({ color: 0x5c7722 });
+    this.pieceBackMat = new MeshBasicMaterial({
+      map: this.pieceTextureCache.getBackTexture()
     });
     this.hitboxMat = new MeshBasicMaterial({
       transparent: true,
@@ -458,10 +349,6 @@ export class JunqiSceneController {
       this.attackMarkers.set(i, atkMarker);
     }
 
-    if (!this.liteMode) {
-      this.buildRainParticles();
-    }
-
     // Initialize Web Worker for off-main-thread AI search
     this.initAIWorker();
 
@@ -490,12 +377,9 @@ export class JunqiSceneController {
     });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(this.container.clientWidth || window.innerWidth, this.container.clientHeight || window.innerHeight);
-    renderer.toneMapping = ACESFilmicToneMapping;
-    renderer.toneMappingExposure = this.liteMode ? 1.0 : this.activePreset.exposure;
-    renderer.shadowMap.enabled = !this.liteMode;
-    if (!this.liteMode) {
-      renderer.shadowMap.type = PCFSoftShadowMap;
-    }
+    renderer.toneMapping = NoToneMapping;
+    renderer.toneMappingExposure = 1.0;
+    renderer.shadowMap.enabled = false;
 
     await renderer.init();
     if (this.disposed) {
@@ -516,9 +400,6 @@ export class JunqiSceneController {
     window.addEventListener('pointerup', this.boundPointerUp);
     window.addEventListener('pointercancel', this.boundPointerUp);
 
-    if (!this.liteMode) {
-      this.applyPresetInstant(this.activePreset);
-    }
     this.emitState();
 
     // Warm up GPU pipelines & upload paper/piece textures ONCE during init (before Menu interaction!)
@@ -530,17 +411,6 @@ export class JunqiSceneController {
     renderer.render(this.scene, this.cameraRig.camera);
     this.cameraRig.camera.position.copy(prevPos);
     this.cameraRig.camera.quaternion.copy(prevQuat);
-
-    if (!this.liteMode) {
-      // Check local clock every 60s to smoothly cross-fade courtyard mood across dawn/day/dusk/night
-      this.autoWeatherTimer = window.setInterval(() => {
-        if (this.disposed) return;
-        const desired = resolveAutoWeatherPreset(this.daytimeChoice);
-        if (desired !== this.targetPreset.id) {
-          this.setWeatherPreset(desired);
-        }
-      }, 60_000);
-    }
 
     this.lastTime = performance.now();
     this.loop(this.lastTime);
@@ -575,32 +445,6 @@ export class JunqiSceneController {
     saveMatch(this.engine.exportSnapshot());
     saveLastMove(null);
     this.rebuildBoardVisuals();
-    this.emitState();
-  }
-
-  setWeatherPreset(id: WeatherPresetId): void {
-    if (this.liteMode) return;
-    this.audio.unlock();
-    const next = getWeatherPreset(id);
-    if (next.id === this.targetPreset.id && this.weatherLerp >= 1) return;
-
-    this.fromPreset = this.sampleCurrentInterpolatedPreset();
-    this.targetPreset = next;
-    this.weatherLerp = 0;
-    this.activePreset = next;
-
-    this.ensureCourtyardTexture(next.id);
-    const backTex = this.bgTextureMap.get(this.fromPreset.id);
-    const frontTex = this.bgTextureMap.get(next.id);
-    if (backTex) {
-      this.bgBackMat.map = backTex;
-      this.bgBackMat.needsUpdate = true;
-    }
-    if (frontTex) {
-      this.bgFrontMat.map = frontTex;
-      this.bgFrontMat.needsUpdate = true;
-    }
-    this.bgFrontMat.opacity = 0;
     this.emitState();
   }
 
@@ -778,10 +622,6 @@ export class JunqiSceneController {
     this.disposed = true;
     this.cancelPendingAI();
     this.clearPressTimer();
-    if (this.autoWeatherTimer !== null) {
-      window.clearInterval(this.autoWeatherTimer);
-      this.autoWeatherTimer = null;
-    }
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -812,11 +652,6 @@ export class JunqiSceneController {
 
     for (const mat of this.sharedMaterials) mat.dispose();
     this.sharedMaterials.length = 0;
-
-    if (this.rainCanvas) {
-      releaseCanvas(this.rainCanvas);
-      this.rainCanvas = null;
-    }
 
     if (this.renderer) {
       if (this.renderer.domElement.parentNode === this.container) {
@@ -964,14 +799,12 @@ export class JunqiSceneController {
 
   // --- Board Visual Sync (strictly consumes projected board state!) ---
 
-  private getFrontMat(side: Side, rank: PieceRank): MeshStandardMaterial {
+  private getFrontMat(side: Side, rank: PieceRank): MeshBasicMaterial {
     const key = `${side}_${rank}`;
     const existing = this.frontMatCache.get(key);
     if (existing) return existing;
-    const mat = new MeshStandardMaterial({
-      map: this.pieceTextureCache.getFrontTexture(side, rank),
-      roughness: 0.46,
-      metalness: 0.02
+    const mat = new MeshBasicMaterial({
+      map: this.pieceTextureCache.getFrontTexture(side, rank)
     });
     this.frontMatCache.set(key, mat);
     this.sharedMaterials.push(mat);
@@ -1000,8 +833,6 @@ export class JunqiSceneController {
 
       const pivot = new Group();
       const bodyMesh = new Mesh(this.pieceBodyGeo, this.pieceBodyMat);
-      bodyMesh.castShadow = true;
-      bodyMesh.receiveShadow = true;
       pivot.add(bodyMesh);
 
       const frontMat =
@@ -1012,13 +843,11 @@ export class JunqiSceneController {
       const frontPlate = new Mesh(this.piecePlateGeo, frontMat);
       frontPlate.rotation.x = -Math.PI / 2;
       frontPlate.position.y = halfH + 0.003;
-      frontPlate.receiveShadow = true;
       pivot.add(frontPlate);
 
       const backPlate = new Mesh(this.piecePlateGeo, this.pieceBackMat);
       backPlate.rotation.x = Math.PI / 2;
       backPlate.position.y = -halfH - 0.003;
-      backPlate.receiveShadow = true;
       pivot.add(backPlate);
 
       pivot.rotation.x = cell.isRevealed ? 0 : Math.PI;
@@ -1073,10 +902,12 @@ export class JunqiSceneController {
         vp.visibleSide = evt.actorSide;
         vp.visibleRank = evt.attackerRank;
         vp.frontPlate.material = this.getFrontMat(evt.actorSide, evt.attackerRank);
-        vp.isFlipping = true;
-        vp.flipProgress = 0;
-        vp.flipFrom = Math.PI;
+        vp.isFlipping = false;
+        vp.flipProgress = 1;
+        vp.flipFrom = 0;
         vp.flipTo = 0;
+        vp.pivot.rotation.x = 0;
+        vp.root.position.y = vp.baseY;
       }
 
       this.audio.playFlip();
@@ -1100,7 +931,7 @@ export class JunqiSceneController {
           this.audio.playEngineerReveal();
         }
       }
-      window.setTimeout(() => this.onActionAnimComplete(evt), 380);
+      window.setTimeout(() => this.onActionAnimComplete(evt), 80);
     } else {
       const attackerVp = this.visualPieces.get(evt.attackerPieceId);
       const defenderVp = evt.defenderPieceId >= 0 ? this.visualPieces.get(evt.defenderPieceId) : undefined;
@@ -1527,153 +1358,12 @@ export class JunqiSceneController {
     }
   }
 
-  // --- Courtyard Weather & Particles ---
-
-  private ensureCourtyardTexture(id: WeatherPresetId): void {
-    if (this.bgTextureMap.has(id)) return;
-    const preset = getWeatherPreset(id);
-    this.textureLoader.load(preset.bgUrl, (tex) => {
-      if (this.disposed) {
-        tex.dispose();
-        return;
-      }
-      tex.colorSpace = SRGBColorSpace;
-      this.loadedTextures.push(tex);
-      this.bgTextureMap.set(preset.id, tex);
-
-      if (preset.id === this.targetPreset.id && !this.bgBackMat.map) {
-        this.bgBackMat.map = tex;
-        this.bgBackMat.needsUpdate = true;
-      }
-      if (preset.id === this.targetPreset.id && this.weatherLerp < 1) {
-        this.bgFrontMat.map = tex;
-        this.bgFrontMat.needsUpdate = true;
-      }
-    });
-  }
-
-  private buildRainParticles(): void {
-    const count = 220;
-    const positions = new Float32Array(count * 3);
-    const velocities = new Float32Array(count);
-
-    for (let i = 0; i < count; i++) {
-      positions[i * 3] = (Math.random() - 0.5) * 28;
-      positions[i * 3 + 1] = Math.random() * 14 + 0.5;
-      positions[i * 3 + 2] = (Math.random() - 0.5) * 24 - 3;
-      velocities[i] = 10 + Math.random() * 7;
-    }
-
-    const geo = new BufferGeometry();
-    geo.setAttribute('position', new Float32BufferAttribute(positions, 3));
-    this.sharedGeometries.push(geo);
-
-    const canvas = document.createElement('canvas');
-    canvas.width = 16;
-    canvas.height = 64;
-    const ctx = canvas.getContext('2d')!;
-    const g = ctx.createLinearGradient(8, 0, 8, 64);
-    g.addColorStop(0, 'rgba(220,235,250,0)');
-    g.addColorStop(0.5, 'rgba(220,235,250,0.75)');
-    g.addColorStop(1, 'rgba(220,235,250,0)');
-    ctx.fillStyle = g;
-    ctx.fillRect(6, 0, 4, 64);
-    this.rainCanvas = canvas;
-
-    const tex = new CanvasTexture(canvas);
-    this.loadedTextures.push(tex);
-
-    const mat = new PointsMaterial({
-      map: tex,
-      color: 0xdce9f5,
-      size: 0.42,
-      transparent: true,
-      opacity: this.activePreset.rainOpacity,
-      depthWrite: false
-    });
-    this.sharedMaterials.push(mat);
-
-    const points = new Points(geo, mat);
-    this.rainPoints = points;
-    this.rainMat = mat;
-    this.rainVelocities = velocities;
-    this.scene.add(points);
-  }
-
   private handleResize(): void {
     if (!this.renderer) return;
     const w = this.container.clientWidth || window.innerWidth;
     const h = this.container.clientHeight || window.innerHeight;
     this.cameraRig.resize(w, h);
     this.renderer.setSize(w, h);
-  }
-
-  private sampleCurrentInterpolatedPreset(): WeatherPreset {
-    const t = easeInOutCubic(Math.min(1, this.weatherLerp));
-    const lerpNum = (a: number, b: number) => a + (b - a) * t;
-    const lerpColor = (a: number, b: number) => new Color(a).lerp(new Color(b), t).getHex();
-
-    return {
-      ...this.targetPreset,
-      dirLightColor: lerpColor(this.fromPreset.dirLightColor, this.targetPreset.dirLightColor),
-      dirLightIntensity: lerpNum(this.fromPreset.dirLightIntensity, this.targetPreset.dirLightIntensity),
-      dirLightPos: [
-        lerpNum(this.fromPreset.dirLightPos[0], this.targetPreset.dirLightPos[0]),
-        lerpNum(this.fromPreset.dirLightPos[1], this.targetPreset.dirLightPos[1]),
-        lerpNum(this.fromPreset.dirLightPos[2], this.targetPreset.dirLightPos[2])
-      ],
-      hemiSkyColor: lerpColor(this.fromPreset.hemiSkyColor, this.targetPreset.hemiSkyColor),
-      hemiGroundColor: lerpColor(this.fromPreset.hemiGroundColor, this.targetPreset.hemiGroundColor),
-      hemiIntensity: lerpNum(this.fromPreset.hemiIntensity, this.targetPreset.hemiIntensity),
-      lampColor: lerpColor(this.fromPreset.lampColor, this.targetPreset.lampColor),
-      lampIntensity: lerpNum(this.fromPreset.lampIntensity, this.targetPreset.lampIntensity),
-      exposure: lerpNum(this.fromPreset.exposure, this.targetPreset.exposure),
-      rainOpacity: lerpNum(this.fromPreset.rainOpacity, this.targetPreset.rainOpacity)
-    };
-  }
-
-  private applyPresetInstant(p: WeatherPreset): void {
-    this.dirLight.color.setHex(p.dirLightColor);
-    this.dirLight.intensity = p.dirLightIntensity;
-    this.dirLight.position.set(...p.dirLightPos);
-    this.hemiLight.color.setHex(p.hemiSkyColor);
-    this.hemiLight.groundColor.setHex(p.hemiGroundColor);
-    this.hemiLight.intensity = p.hemiIntensity;
-    this.lampLight.color.setHex(p.lampColor);
-    this.lampLight.intensity = p.lampIntensity;
-    if (this.scene.background instanceof Color) {
-      this.scene.background.setHex(p.fogColor);
-    }
-    this.bgBackMat.color.setHex(p.bgTint);
-    this.bgFrontMat.color.setHex(p.bgTint);
-    if (this.renderer) this.renderer.toneMappingExposure = p.exposure;
-    if (this.rainMat) this.rainMat.opacity = p.rainOpacity;
-  }
-
-  private updateWeather(dt: number): void {
-    if (this.weatherLerp >= 1) {
-      if (this.targetPreset.lampIntensity > 0.5) {
-        this.flameTime += dt;
-        const flicker = 1 + Math.sin(this.flameTime * 6.5) * 0.015 + Math.cos(this.flameTime * 11.7) * 0.01;
-        this.lampLight.intensity = this.targetPreset.lampIntensity * flicker;
-      }
-      return;
-    }
-
-    this.weatherLerp = Math.min(1, this.weatherLerp + dt / this.weatherDuration);
-    const t = easeInOutCubic(this.weatherLerp);
-    const sample = this.sampleCurrentInterpolatedPreset();
-    this.applyPresetInstant(sample);
-
-    this.bgFrontMat.opacity = t;
-    if (this.weatherLerp >= 1) {
-      const targetTex = this.bgTextureMap.get(this.targetPreset.id);
-      if (targetTex) {
-        this.bgBackMat.map = targetTex;
-        this.bgBackMat.needsUpdate = true;
-      }
-      this.bgFrontMat.opacity = 0;
-    }
   }
 
   private updateAnimations(dt: number): void {
@@ -1760,20 +1450,8 @@ export class JunqiSceneController {
     }
   }
 
-  private updateRain(dt: number): void {
-    if (!this.rainPoints || !this.rainMat || this.rainMat.opacity <= 0.01) return;
-    const posAttr = this.rainPoints.geometry.getAttribute('position');
-    const arr = posAttr.array as Float32Array;
-    for (let i = 0; i < this.rainVelocities.length; i++) {
-      arr[i * 3 + 1] -= this.rainVelocities[i] * dt;
-      if (arr[i * 3 + 1] < 0.2) arr[i * 3 + 1] = 13 + Math.random() * 2;
-    }
-    posAttr.needsUpdate = true;
-  }
-
   private emitState(): void {
     this.onStateChange?.({
-      activePreset: this.targetPreset.id,
       viewMode: this.cameraRig.viewMode,
       phase: this.engine.phase,
       endReason: this.engine.endReason,
@@ -1800,14 +1478,8 @@ export class JunqiSceneController {
     const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
     this.lastTime = now;
 
-    if (!this.liteMode) {
-      this.updateWeather(dt);
-    }
     this.updateAnimations(dt);
     this.fx.update(dt);
-    if (!this.liteMode) {
-      this.updateRain(dt);
-    }
     this.cameraRig.update(dt);
 
     // Subtle micro-shake on bomb explosion / equal-rank clash

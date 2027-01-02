@@ -5,7 +5,6 @@ import {
   Group,
   Mesh,
   MeshBasicMaterial,
-  MeshStandardMaterial,
   PlaneGeometry,
   Shape,
   Vector2
@@ -15,52 +14,21 @@ import { PaperBoardTextureSet } from './proceduralTextures';
 
 export function buildFoldedPaperBoard(textures: PaperBoardTextureSet): Group {
   const group = new Group();
-  group.name = 'FoldedPaperBoard';
+  group.name = 'FlatJunqiBoard';
 
-  const { paperWidth, paperDepth } = BOARD_LAYOUT;
-  const segX = 40;
-  const segZ = 60;
+  const { paperWidth, paperDepth, paperBaseY } = BOARD_LAYOUT;
 
-  // Soft natural drop shadow directly on the dirt ground using the paper's frayed alpha silhouette
-  const shadowGeo = new PlaneGeometry(paperWidth + 0.04, paperDepth + 0.04);
-  shadowGeo.rotateX(-Math.PI / 2);
-  const shadowMat = new MeshBasicMaterial({
-    color: 0x000000,
-    map: textures.map,
-    transparent: true,
-    opacity: 0.24,
-    depthWrite: false
-  });
-  const shadowMesh = new Mesh(shadowGeo, shadowMat);
-  shadowMesh.position.set(0.05, 0.004, 0.07);
-  group.add(shadowMesh);
-
-  // Single authentic worn/frayed paper sheet with irregular organic alpha edges
-  const geo = new PlaneGeometry(paperWidth, paperDepth, segX, segZ);
+  // Clean flat rectangular board matching the schematic (no drop shadow, no creases)
+  const geo = new PlaneGeometry(paperWidth, paperDepth, 1, 1);
   geo.rotateX(-Math.PI / 2);
 
-  const pos = geo.attributes.position;
-  for (let i = 0; i < pos.count; i++) {
-    const x = pos.getX(i);
-    const z = pos.getZ(i);
-    pos.setY(i, getPaperHeightAt(x, z));
-  }
-  geo.computeVertexNormals();
-
-  const paperMat = new MeshStandardMaterial({
+  const paperMat = new MeshBasicMaterial({
     map: textures.map,
-    normalMap: textures.normalMap,
-    normalScale: new Vector2(0.85, 0.85),
-    roughnessMap: textures.roughnessMap,
-    roughness: 0.96,
-    metalness: 0.0,
-    alphaTest: 0.45,
     transparent: false
   });
 
   const sheet = new Mesh(geo, paperMat);
-  sheet.receiveShadow = true;
-  sheet.castShadow = false;
+  sheet.position.y = paperBaseY;
   group.add(sheet);
 
   return group;

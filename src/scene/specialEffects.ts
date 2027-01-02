@@ -5,7 +5,6 @@ import {
   Group,
   Mesh,
   MeshBasicMaterial,
-  MeshStandardMaterial,
   PlaneGeometry,
   RingGeometry,
   Scene,
@@ -84,14 +83,14 @@ export class SpecialEffectsManager {
   private readonly confettiGeo = new PlaneGeometry(0.2, 0.12);
   private readonly fireballGeo = new SphereGeometry(0.46, 14, 10);
 
-  // Shared base materials
-  private readonly woodMat = new MeshStandardMaterial({ color: 0x6f4b2a, roughness: 0.78 });
-  private readonly goldMat = new MeshStandardMaterial({ color: 0xe3b857, roughness: 0.34, metalness: 0.72 });
-  private readonly castIronMat = new MeshStandardMaterial({ color: 0x26292e, roughness: 0.56, metalness: 0.42 });
-  private readonly mineOliveMat = new MeshStandardMaterial({ color: 0x45583a, roughness: 0.64, metalness: 0.28 });
-  private readonly fuseMat = new MeshStandardMaterial({ color: 0xb99d6e, roughness: 0.92 });
-  private readonly redFlagMat = new MeshStandardMaterial({ color: 0xc92a22, roughness: 0.78, side: DoubleSide });
-  private readonly blueFlagMat = new MeshStandardMaterial({ color: 0x1e56a0, roughness: 0.78, side: DoubleSide });
+  // Shared base materials (unlit for zero-lighting mode)
+  private readonly woodMat = new MeshBasicMaterial({ color: 0x7c542f });
+  private readonly goldMat = new MeshBasicMaterial({ color: 0xf2c962 });
+  private readonly castIronMat = new MeshBasicMaterial({ color: 0x353940 });
+  private readonly mineOliveMat = new MeshBasicMaterial({ color: 0x566d48 });
+  private readonly fuseMat = new MeshBasicMaterial({ color: 0xcab080 });
+  private readonly redFlagMat = new MeshBasicMaterial({ color: 0xd92e26, side: DoubleSide });
+  private readonly blueFlagMat = new MeshBasicMaterial({ color: 0x1d62c2, side: DoubleSide });
   private readonly sparkMat = new MeshBasicMaterial({ color: 0xffb347 });
 
   private confettiTimer = 0;
@@ -129,7 +128,6 @@ export class SpecialEffectsManager {
 
     const pole = new Mesh(this.poleGeo, this.woodMat);
     pole.position.y = 0.9;
-    pole.castShadow = true;
     group.add(pole);
 
     const finial = new Mesh(this.finialGeo, this.goldMat);
@@ -138,7 +136,6 @@ export class SpecialEffectsManager {
 
     const cloth = new Mesh(this.flagClothGeo, side === Side.Red ? this.redFlagMat : this.blueFlagMat);
     cloth.position.set(0.58, 1.44, 0);
-    cloth.castShadow = true;
     group.add(cloth);
 
     this.root.add(group);
@@ -160,7 +157,6 @@ export class SpecialEffectsManager {
     group.position.set(pos.x, pos.y + 0.45, pos.z);
 
     const body = new Mesh(this.bombBodyGeo, this.castIronMat);
-    body.castShadow = true;
     group.add(body);
 
     const cap = new Mesh(this.bombCapGeo, this.goldMat);
@@ -195,7 +191,6 @@ export class SpecialEffectsManager {
     group.position.set(pos.x, pos.y + 0.2, pos.z);
 
     const body = new Mesh(this.mineBodyGeo, this.mineOliveMat);
-    body.castShadow = true;
     group.add(body);
 
     const cap = new Mesh(this.mineCapGeo, this.goldMat);

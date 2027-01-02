@@ -11,7 +11,6 @@ import {
 import { createEmptyStats, GameRulesConfig } from './core/types';
 import { JunqiSceneController, RankCardInfo, SceneGameState } from './scene/junqiSceneController';
 import { loadDifficultyTier, loadSavedRules } from './scene/persistence';
-import { resolveAutoWeatherPreset } from './scene/weatherPresets';
 import AiDrawOfferBanner from './ui/AiDrawOfferBanner';
 import DifficultySelector from './ui/DifficultySelector';
 import GameCanvas from './ui/GameCanvas';
@@ -21,7 +20,6 @@ export default function App() {
   const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
   const isLiteMode = pathname === '/lite' || pathname === '/lite/' || pathname.startsWith('/lite/');
   const [game, setGame] = createSignal<SceneGameState>({
-    activePreset: resolveAutoWeatherPreset(),
     viewMode: isLiteMode ? 'play' : 'menu',
     phase: GamePhase.Playing,
     endReason: EndReason.None,
