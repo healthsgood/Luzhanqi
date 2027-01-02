@@ -86,6 +86,20 @@ interface PulseEffect {
   doubleRing: boolean;
 }
 
+interface MoveAnim {
+  evt: BattleEvent;
+  path: readonly number[];
+  side: Side;
+  rank: PieceRank;
+  defender: { isRevealed: boolean; side: Side | null; rank: PieceRank | null } | null;
+  elapsed: number;
+  duration: number;
+}
+
+function easeInOutCubic(t: number): number {
+  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+}
+
 const SKY_BLUE_BG = '#96d1f1';
 const BOARD_FRAME_OUTER = '#594d3b';
 const BOARD_FRAME_FILL = '#8c7f64';
@@ -95,6 +109,7 @@ const PIECE_RED_BG = '#c91e18';
 const PIECE_BLUE_BG = '#1452b8';
 const PIECE_BACK_BG = '#799b2e'; // rgb(121, 155, 46)
 const PIECE_BACK_BORDER = '#5c7722';
+const AI_MOVE_DELAY_MS = 2000;
 
 function hash2D(x: number, y: number): number {
   const n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
@@ -121,6 +136,7 @@ export class JunqiSceneController {
   private pendingAiReqId: number | null = null;
   private pendingDrawReqId: number | null = null;
   private aiTimer: number | null = null;
+  private aiTurnStartMs = 0;
   private aiModelName: string | null = null;
   private aiBackend: string | null = null;
   private aiModelError: string | null = null;
@@ -139,8 +155,9 @@ export class JunqiSceneController {
   private isAiThinking = false;
   private lastToast = '';
 
-  // Brief non-blocking 2D ring pulses (only runs rAF while non-empty)
+  // Brief non-blocking 2D ring pulses + smooth 2D piece slide animation (0 rAF calls when idle)
   private readonly pulses: PulseEffect[] = [];
+  private activeMove: MoveAnim | null = null;
   private rafId: number | null = null;
   private lastFrameTime = 0;
 
@@ -269,6 +286,7 @@ export class JunqiSceneController {
     this.audio.unlock();
     this.cancelPendingAI();
     this.clearSelection();
+    this.activeMove = null;
     this.pulses.length = 0;
     this.lastMoveEvent = null;
     this.resetMatchLearningCounters();
@@ -334,11 +352,12 @@ export class JunqiSceneController {
 
   undoMove(): void {
     this.audio.unlock();
-    if (this.isAiThinking) return;
+    if (this.isAiThinking || this.activeMove !== null) return;
     if (this.engine.undo()) {
       this.pendingAiDrawOffer = false;
       this.pendingDrawReqId = null;
       this.clearSelection();
+      this.activeMove = null;
       this.pulses.length = 0;
       this.lastMoveEvent = null;
       this.refreshProjectedBoard();
@@ -356,6 +375,7 @@ export class JunqiSceneController {
   resign(): void {
     this.audio.unlock();
     this.cancelPendingAI();
+    this.activeMove = null;
     this.engine.resign(PlayerSlot.Player0);
     saveMatch(this.engine.exportSnapshot());
     this.audio.playResult(false);
@@ -531,18 +551,28 @@ export class JunqiSceneController {
   private handleAIResult(action: MoveAction | null, predictedEval: number): void {
     this.pendingAiReqId = null;
     this.pendingDrawReqId = null;
-    this.isAiThinking = false;
     if (Number.isFinite(predictedEval)) {
       this.lastAiEval = predictedEval;
     }
-    if (action && this.engine.phase === GamePhase.Playing && this.engine.currentTurn === PlayerSlot.Player1) {
-      if (action.type === ActionType.Move) {
-        this.recentAiMoves.push(`${action.fromNode}->${action.toNode}`);
-        if (this.recentAiMoves.length > 6) this.recentAiMoves.shift();
+    const apply = () => {
+      this.aiTimer = null;
+      this.isAiThinking = false;
+      if (this.disposed) return;
+      if (action && this.engine.phase === GamePhase.Playing && this.engine.currentTurn === PlayerSlot.Player1) {
+        if (action.type === ActionType.Move) {
+          this.recentAiMoves.push(`${action.fromNode}->${action.toNode}`);
+          if (this.recentAiMoves.length > 6) this.recentAiMoves.shift();
+        }
+        this.executeActionInstant(action);
+      } else {
+        this.emitState();
       }
-      this.executeActionInstant(action);
+    };
+    const remain = Math.max(0, AI_MOVE_DELAY_MS - (performance.now() - this.aiTurnStartMs));
+    if (action && remain > 0 && this.engine.phase === GamePhase.Playing && this.engine.currentTurn === PlayerSlot.Player1) {
+      this.aiTimer = window.setTimeout(apply, remain);
     } else {
-      this.emitState();
+      apply();
     }
   }
 
@@ -556,33 +586,21 @@ export class JunqiSceneController {
     }
 
     this.isAiThinking = true;
+    this.aiTurnStartMs = performance.now();
     this.emitState();
 
-    this.aiTimer = window.setTimeout(() => {
-      this.aiTimer = null;
-      if (this.disposed || this.engine.phase !== GamePhase.Playing || this.engine.currentTurn !== PlayerSlot.Player1) {
-        this.isAiThinking = false;
-        this.emitState();
-        return;
-      }
-      if (!this.aiWorker || !this.aiModelName) {
-        this.isAiThinking = false;
-        this.emitState();
-        return;
-      }
-      const reqId = ++this.workerRequestSeq;
-      this.pendingAiReqId = reqId;
-      const req: AIWorkerRequest = {
-        type: 'decide',
-        requestId: reqId,
-        snapshot: this.engine.exportSnapshot(),
-        rules: { ...this.engine.rules },
-        difficulty: this.difficultyTier,
-        recentMoves: [...this.recentAiMoves],
-        lastFocusNode: this.lastFocusNode
-      };
-      this.aiWorker.postMessage(req);
-    }, 100);
+    const reqId = ++this.workerRequestSeq;
+    this.pendingAiReqId = reqId;
+    const req: AIWorkerRequest = {
+      type: 'decide',
+      requestId: reqId,
+      snapshot: this.engine.exportSnapshot(),
+      rules: { ...this.engine.rules },
+      difficulty: this.difficultyTier,
+      recentMoves: [...this.recentAiMoves],
+      lastFocusNode: this.lastFocusNode
+    };
+    this.aiWorker.postMessage(req);
   }
 
   private cancelPendingAI(): void {
@@ -622,9 +640,17 @@ export class JunqiSceneController {
     this.lastFocusNode = null;
   }
 
-  // --- Instant Game Action Execution (Zero Flip/Move Transition Animations) ---
+  // --- Instant Flips + Smooth 2D Sliding Move Animation ---
 
   private executeActionInstant(action: MoveAction): void {
+    // Capture defender visual before engine mutates the board so it stays visible until attacker arrives
+    const preDef =
+      action.type === ActionType.Move ? this.projectedCache[action.toNode] : undefined;
+    const defenderInfo =
+      preDef && preDef.isOccupied
+        ? { isRevealed: preDef.isRevealed, side: preDef.visibleSide, rank: preDef.visibleRank }
+        : null;
+
     const evt = this.engine.tryExecuteAction(action);
     if (!evt) return;
 
@@ -653,45 +679,72 @@ export class JunqiSceneController {
         this.spawnPulse(evt.fromNode, '#26a69a', 0.42, 1.45, false);
         this.audio.playEngineerReveal();
       }
-    } else {
-      const defenderSide = evt.actorSide === Side.Red ? Side.Blue : Side.Red;
-      const mineClearedNow =
-        evt.defenderRank === PieceRank.Landmine &&
-        (evt.outcome === CombatOutcome.AttackerWins || evt.outcome === CombatOutcome.BothDestroyed);
-
-      if (evt.outcome === CombatOutcome.AttackerWins) {
-        if (evt.defenderRank === PieceRank.Landmine) {
-          this.spawnPulse(evt.toNode, '#66bb6a', 0.42, 1.55, true);
-          this.audio.playMineDisarm();
-        } else if (evt.defenderRank === PieceRank.Flag) {
-          this.spawnPulse(evt.toNode, '#ffd54f', 0.6, 2.0, true);
-          this.audio.playFlagVictory();
-        } else {
-          this.spawnPulse(evt.toNode, '#ffffff', 0.28, 1.35, false);
-          this.audio.playCapture();
-        }
-      } else if (evt.outcome === CombatOutcome.DefenderWins) {
-        this.spawnPulse(evt.toNode, '#ef5350', 0.34, 1.4, false);
-        this.audio.playCapture();
-      } else if (evt.outcome === CombatOutcome.BothDestroyed) {
-        const isBombTrade = evt.attackerRank === PieceRank.Bomb || evt.defenderRank === PieceRank.Bomb;
-        if (isBombTrade) {
-          this.spawnPulse(evt.toNode, '#ff8f00', 0.48, 1.85, true);
-          this.audio.playExplosion();
-        } else {
-          this.spawnPulse(evt.toNode, '#ffe082', 0.36, 1.45, false);
-          this.audio.playEqualClash();
-        }
-      } else {
-        this.audio.playFlip();
-      }
-
-      if (mineClearedNow && this.engine.countRemainingMines(defenderSide) === 0) {
-        this.audio.playAllMinesCleared();
-      }
+      this.finishAction(evt);
+      return;
     }
 
-    // Immediate post-move completion (zero waiting for flip/slide animations)
+    // Smooth 2D sliding animation along evt.path for every Move / Capture
+    if (evt.path.length >= 2 && evt.actorSide !== Side.None && evt.attackerRank !== null) {
+      const duration = Math.min(0.68, Math.max(0.36, 0.24 + evt.path.length * 0.085));
+      this.activeMove = {
+        evt,
+        path: evt.path,
+        side: evt.actorSide,
+        rank: evt.attackerRank,
+        defender: defenderInfo,
+        elapsed: 0,
+        duration
+      };
+      this.audio.playSlide(duration);
+      this.emitState();
+      this.ensureAnimLoop();
+      this.render();
+      return;
+    }
+
+    this.applyMoveImpactFX(evt);
+    this.finishAction(evt);
+  }
+
+  private applyMoveImpactFX(evt: BattleEvent): void {
+    const defenderSide = evt.actorSide === Side.Red ? Side.Blue : Side.Red;
+    const mineClearedNow =
+      evt.defenderRank === PieceRank.Landmine &&
+      (evt.outcome === CombatOutcome.AttackerWins || evt.outcome === CombatOutcome.BothDestroyed);
+
+    if (evt.outcome === CombatOutcome.AttackerWins) {
+      if (evt.defenderRank === PieceRank.Landmine) {
+        this.spawnPulse(evt.toNode, '#66bb6a', 0.42, 1.55, true);
+        this.audio.playMineDisarm();
+      } else if (evt.defenderRank === PieceRank.Flag) {
+        this.spawnPulse(evt.toNode, '#ffd54f', 0.6, 2.0, true);
+        this.audio.playFlagVictory();
+      } else {
+        this.spawnPulse(evt.toNode, '#ffffff', 0.28, 1.35, false);
+        this.audio.playCapture();
+      }
+    } else if (evt.outcome === CombatOutcome.DefenderWins) {
+      this.spawnPulse(evt.toNode, '#ef5350', 0.34, 1.4, false);
+      this.audio.playCapture();
+    } else if (evt.outcome === CombatOutcome.BothDestroyed) {
+      const isBombTrade = evt.attackerRank === PieceRank.Bomb || evt.defenderRank === PieceRank.Bomb;
+      if (isBombTrade) {
+        this.spawnPulse(evt.toNode, '#ff8f00', 0.48, 1.85, true);
+        this.audio.playExplosion();
+      } else {
+        this.spawnPulse(evt.toNode, '#ffe082', 0.36, 1.45, false);
+        this.audio.playEqualClash();
+      }
+    } else {
+      this.audio.playFlip();
+    }
+
+    if (mineClearedNow && this.engine.countRemainingMines(defenderSide) === 0) {
+      this.audio.playAllMinesCleared();
+    }
+  }
+
+  private finishAction(evt: BattleEvent): void {
     if (evt.resultingPhase !== GamePhase.Playing) {
       if (evt.resultingReason !== EndReason.FlagCaptured) {
         this.audio.playResult(evt.resultingPhase === GamePhase.Player0Win);
@@ -727,19 +780,33 @@ export class JunqiSceneController {
     }
   }
 
-  private spawnPulse(nodeIndex: number, color: string, duration: number, maxScale: number, doubleRing: boolean): void {
-    this.pulses.push({ nodeIndex, color, age: 0, duration, maxScale, doubleRing });
+  private ensureAnimLoop(): void {
     if (this.rafId === null) {
       this.lastFrameTime = performance.now();
-      this.rafId = requestAnimationFrame(this.tickPulses);
+      this.rafId = requestAnimationFrame(this.tickAnims);
     }
   }
 
-  private tickPulses = (now: number): void => {
+  private spawnPulse(nodeIndex: number, color: string, duration: number, maxScale: number, doubleRing: boolean): void {
+    this.pulses.push({ nodeIndex, color, age: 0, duration, maxScale, doubleRing });
+    this.ensureAnimLoop();
+  }
+
+  private tickAnims = (now: number): void => {
     this.rafId = null;
     if (this.disposed) return;
     const dt = Math.min(0.05, Math.max(0.001, (now - this.lastFrameTime) / 1000));
     this.lastFrameTime = now;
+
+    if (this.activeMove) {
+      this.activeMove.elapsed += dt;
+      if (this.activeMove.elapsed >= this.activeMove.duration) {
+        const done = this.activeMove;
+        this.activeMove = null;
+        this.applyMoveImpactFX(done.evt);
+        this.finishAction(done.evt);
+      }
+    }
 
     for (let i = this.pulses.length - 1; i >= 0; i--) {
       this.pulses[i].age += dt;
@@ -748,8 +815,8 @@ export class JunqiSceneController {
       }
     }
     this.render();
-    if (this.pulses.length > 0) {
-      this.rafId = requestAnimationFrame(this.tickPulses);
+    if (this.activeMove !== null || this.pulses.length > 0) {
+      this.rafId = requestAnimationFrame(this.tickAnims);
     }
   };
 
@@ -855,7 +922,7 @@ export class JunqiSceneController {
 
     if (event.target !== this.canvas) return;
     if (wasLong || this.viewMode !== 'play') return;
-    if (this.engine.phase !== GamePhase.Playing || this.isAiThinking) return;
+    if (this.engine.phase !== GamePhase.Playing || this.isAiThinking || this.activeMove !== null) return;
     if (this.engine.rules.isPvE && this.engine.currentTurn !== PlayerSlot.Player0) return;
 
     const nodeIdx = this.pickNodeIndex(event);
@@ -1308,12 +1375,41 @@ export class JunqiSceneController {
     const projected = this.projectedCache;
     const halfPw = pw * 0.5;
     const halfPh = ph * 0.5;
+    const moveAnim = this.activeMove;
 
     for (let i = 0; i < projected.length; i++) {
       const cell = projected[i];
       if (!cell.isOccupied) continue;
+      if (moveAnim && cell.nodeIndex === moveAnim.evt.toNode) continue;
       const sprite = this.getPieceSprite(cell.isRevealed, cell.visibleSide, cell.visibleRank);
       ctx.drawImage(sprite, this.nodeScreenX[cell.nodeIndex] - halfPw, this.nodeScreenY[cell.nodeIndex] - halfPh, pw, ph);
+    }
+
+    // Keep defender visible on target square until the sliding attacker arrives
+    if (moveAnim && moveAnim.defender) {
+      const d = moveAnim.defender;
+      const defSprite = this.getPieceSprite(d.isRevealed, d.side, d.rank);
+      const tx = this.nodeScreenX[moveAnim.evt.toNode];
+      const ty = this.nodeScreenY[moveAnim.evt.toNode];
+      ctx.drawImage(defSprite, tx - halfPw, ty - halfPh, pw, ph);
+    }
+
+    // Sliding moving piece drawn on top along every corner of evt.path
+    if (moveAnim && moveAnim.path.length >= 2) {
+      const pNorm = Math.min(1, moveAnim.elapsed / moveAnim.duration);
+      const segCount = moveAnim.path.length - 1;
+      const scaled = pNorm * segCount;
+      const idx = Math.min(segCount - 1, Math.floor(scaled));
+      const localT = easeInOutCubic(scaled - idx);
+      const aNode = moveAnim.path[idx];
+      const bNode = moveAnim.path[idx + 1];
+      const mx = this.nodeScreenX[aNode] + (this.nodeScreenX[bNode] - this.nodeScreenX[aNode]) * localT;
+      const my = this.nodeScreenY[aNode] + (this.nodeScreenY[bNode] - this.nodeScreenY[aNode]) * localT;
+      const liftScale = 1 + Math.sin(pNorm * Math.PI) * 0.08;
+      const mw = pw * liftScale;
+      const mh = ph * liftScale;
+      const moveSprite = this.getPieceSprite(true, moveAnim.side, moveAnim.rank);
+      ctx.drawImage(moveSprite, mx - mw * 0.5, my - mh * 0.5, mw, mh);
     }
 
     // 6. Legal move dots & capturable enemy borders (over pieces for crisp readability)
